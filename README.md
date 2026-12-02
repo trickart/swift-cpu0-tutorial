@@ -130,7 +130,8 @@ CPU の仕様は Verilog 実装と互換ですが、引数の渡し方などの�
 
 | 対象 | ライセンス |
 |---|---|
-| `patches/`（LLVM／clang／lld／Swift への変更） | LLVM 本体と同じ [Apache License v2.0 with LLVM Exceptions](patches/LICENSE.TXT) |
+| `patches/llvm-project.patch`（LLVM／clang／lld への変更） | LLVM 本体と同じ [Apache License v2.0 with LLVM Exceptions](patches/LICENSE-llvm-project.txt) |
+| `patches/swift.patch`（Swift への変更） | Swift 本体と同じ [Apache License v2.0 with Runtime Library Exception](patches/LICENSE-swift.txt) |
 | 上記以外（`docs/` の資料、`sim/`、`runtime/`、`scripts/`、`examples/` など） | [MIT License](LICENSE) |
 
 `scripts/fetch-sources.sh` で取得する LLVM、Swift、オリジナルの Cpu0 チュートリアル（lbd）は、このリポジトリには含まれていません。それぞれのライセンスに従います。
