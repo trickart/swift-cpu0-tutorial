@@ -20,7 +20,7 @@
       <ul>
         <li><a href="{{ '/' | relative_url }}"{% if page.url == "/" %} aria-current="page"{% endif %}>はじめに</a></li>
         {%- for c in chapters %}
-        <li><a href="{{ c.url | relative_url }}"{% if c.url == page.url %} aria-current="page"{% endif %}>{{ c.title | escape }}</a></li>
+        <li><a href="{{ c.url | relative_url }}"{% if c.url == page.url %} aria-current="page"{% endif %}>{{ c.name | slice: 0, 2 }}. {{ c.title | escape }}</a></li>
         {%- endfor %}
       </ul>
     </details>
@@ -36,13 +36,13 @@
         <nav class="pager" aria-label="前後の章">
           {%- if prev_index >= 0 -%}
             {%- assign prev = chapters[prev_index] -%}
-            <a class="prev" href="{{ prev.url | relative_url }}"><span>前の章</span>{{ prev.title | escape }}</a>
+            <a class="prev" href="{{ prev.url | relative_url }}"><span>前の章</span>{{ prev.name | slice: 0, 2 }}. {{ prev.title | escape }}</a>
           {%- else -%}
             <a class="prev" href="{{ '/' | relative_url }}"><span>前へ</span>はじめに</a>
           {%- endif -%}
           {%- if next_index < chapters.size -%}
             {%- assign next = chapters[next_index] -%}
-            <a class="next" href="{{ next.url | relative_url }}"><span>次の章</span>{{ next.title | escape }}</a>
+            <a class="next" href="{{ next.url | relative_url }}"><span>次の章</span>{{ next.name | slice: 0, 2 }}. {{ next.title | escape }}</a>
           {%- endif -%}
         </nav>
       {%- endif -%}
@@ -50,7 +50,7 @@
     {%- if page.url == "/" and chapters.size > 0 -%}
       {%- assign first = chapters[0] -%}
       <nav class="pager" aria-label="最初の章">
-        <a class="next" href="{{ first.url | relative_url }}"><span>最初の章</span>{{ first.title | escape }}</a>
+        <a class="next" href="{{ first.url | relative_url }}"><span>最初の章</span>{{ first.name | slice: 0, 2 }}. {{ first.title | escape }}</a>
       </nav>
     {%- endif -%}
     <footer>
