@@ -73,32 +73,34 @@ J 型:  |   op    |              cx                   |    24 ビット即値
 - `M4[a]` `M2[a]` `M1[a]` … アドレス a から 4／2／1 バイトのメモリ
 - `next` … 次の命令のアドレス（= この命令のアドレス + 4）
 
+「意味」の列の括弧内は、命令名（ニーモニック）の由来になっている英語です。
+
 ### ロード／ストア（L 型）
 
 アドレスは常に「ベースレジスタ + 符号付き 16 ビットオフセット」です。アセンブリでは `ld $v0, 8($sp)` のように書きます。
 
-| op | 命令 | 動作 |
-|---|---|---|
-| 0x01 | `ld  ra, cx(rb)` | `R[ra] = M4[R[rb] + sext(cx)]` |
-| 0x02 | `st  ra, cx(rb)` | `M4[R[rb] + sext(cx)] = R[ra]` |
-| 0x03 | `lb  ra, cx(rb)` | `R[ra] = sext(M1[...])` |
-| 0x04 | `lbu ra, cx(rb)` | `R[ra] = zext(M1[...])` |
-| 0x05 | `sb  ra, cx(rb)` | `M1[...] = R[ra]` の下位 8 ビット |
-| 0x06 | `lh  ra, cx(rb)` | `R[ra] = sext(M2[...])` |
-| 0x07 | `lhu ra, cx(rb)` | `R[ra] = zext(M2[...])` |
-| 0x08 | `sh  ra, cx(rb)` | `M2[...] = R[ra]` の下位 16 ビット |
+| op | 命令 | 意味 | 動作 |
+|---|---|---|---|
+| 0x01 | `ld  ra, cx(rb)` | ワードをロード（load） | `R[ra] = M4[R[rb] + sext(cx)]` |
+| 0x02 | `st  ra, cx(rb)` | ワードをストア（store） | `M4[R[rb] + sext(cx)] = R[ra]` |
+| 0x03 | `lb  ra, cx(rb)` | バイトをロード、符号拡張（load byte） | `R[ra] = sext(M1[...])` |
+| 0x04 | `lbu ra, cx(rb)` | バイトをロード、ゼロ拡張（load byte unsigned） | `R[ra] = zext(M1[...])` |
+| 0x05 | `sb  ra, cx(rb)` | バイトをストア（store byte） | `M1[...] = R[ra]` の下位 8 ビット |
+| 0x06 | `lh  ra, cx(rb)` | ハーフワードをロード、符号拡張（load half） | `R[ra] = sext(M2[...])` |
+| 0x07 | `lhu ra, cx(rb)` | ハーフワードをロード、ゼロ拡張（load half unsigned） | `R[ra] = zext(M2[...])` |
+| 0x08 | `sh  ra, cx(rb)` | ハーフワードをストア（store half） | `M2[...] = R[ra]` の下位 16 ビット |
 
 ### 即値との演算（L 型）
 
-| op | 命令 | 動作 |
-|---|---|---|
-| 0x09 | `addiu ra, rb, cx` | `R[ra] = R[rb] + sext(cx)` |
-| 0x0c | `andi  ra, rb, cx` | `R[ra] = R[rb] & zext(cx)` |
-| 0x0d | `ori   ra, rb, cx` | `R[ra] = R[rb] \| zext(cx)` |
-| 0x0e | `xori  ra, rb, cx` | `R[ra] = R[rb] ^ zext(cx)` |
-| 0x0f | `lui   ra, cx` | `R[ra] = cx << 16` |
-| 0x26 | `slti  ra, rb, cx` | `R[ra] = (R[rb] < sext(cx)) ? 1 : 0`（符号付き比較） |
-| 0x27 | `sltiu ra, rb, cx` | `R[ra] = (R[rb] < zext(cx)) ? 1 : 0`（符号なし比較） |
+| op | 命令 | 意味 | 動作 |
+|---|---|---|---|
+| 0x09 | `addiu ra, rb, cx` | 即値の加算（add immediate unsigned） | `R[ra] = R[rb] + sext(cx)` |
+| 0x0c | `andi  ra, rb, cx` | 即値との論理積（and immediate） | `R[ra] = R[rb] & zext(cx)` |
+| 0x0d | `ori   ra, rb, cx` | 即値との論理和（or immediate） | `R[ra] = R[rb] \| zext(cx)` |
+| 0x0e | `xori  ra, rb, cx` | 即値との排他的論理和（xor immediate） | `R[ra] = R[rb] ^ zext(cx)` |
+| 0x0f | `lui   ra, cx` | 上位 16 ビットに即値をロード（load upper immediate） | `R[ra] = cx << 16` |
+| 0x26 | `slti  ra, rb, cx` | 即値より小さければ 1（set on less than immediate） | `R[ra] = (R[rb] < sext(cx)) ? 1 : 0`（符号付き比較） |
+| 0x27 | `sltiu ra, rb, cx` | 即値より小さければ 1、符号なし（set on less than immediate unsigned） | `R[ra] = (R[rb] < zext(cx)) ? 1 : 0`（符号なし比較） |
 
 `sltiu` の即値がゼロ拡張である点は MIPS と違います（MIPS は符号拡張）。
 
@@ -111,23 +113,23 @@ ori $v0, $v0, 0x5678    # v0 = 0x12345678
 
 ### レジスタ間の演算（A 型）
 
-| op | 命令 | 動作 |
-|---|---|---|
-| 0x11 | `addu ra, rb, rc` | `R[ra] = R[rb] + R[rc]` |
-| 0x12 | `subu ra, rb, rc` | `R[ra] = R[rb] - R[rc]` |
-| 0x13 | `add  ra, rb, rc` | `addu` と同じ。符号付きオーバーフローを `sw` の V ビットに記録 |
-| 0x14 | `sub  ra, rb, rc` | `subu` と同じ。符号付きオーバーフローを `sw` の V ビットに記録 |
-| 0x15 | `clz  ra, rb` | `R[ra]` = `R[rb]` の上位に連続する 0 のビット数 |
-| 0x16 | `clo  ra, rb` | `R[ra]` = `R[rb]` の上位に連続する 1 のビット数 |
-| 0x17 | `mul  ra, rb, rc` | `R[ra] = R[rb] * R[rc]` の下位 32 ビット |
-| 0x18 | `and  ra, rb, rc` | `R[ra] = R[rb] & R[rc]` |
-| 0x19 | `or   ra, rb, rc` | `R[ra] = R[rb] \| R[rc]` |
-| 0x1a | `xor  ra, rb, rc` | `R[ra] = R[rb] ^ R[rc]` |
-| 0x1b | `nor  ra, rb, rc` | `R[ra] = ~(R[rb] \| R[rc])` |
-| 0x28 | `slt  ra, rb, rc` | `R[ra] = (R[rb] < R[rc]) ? 1 : 0`（符号付き） |
-| 0x29 | `sltu ra, rb, rc` | `R[ra] = (R[rb] < R[rc]) ? 1 : 0`（符号なし） |
-| 0x0a | `movz ra, rb, rc` | `if (R[rc] == 0) R[ra] = R[rb]` |
-| 0x0b | `movn ra, rb, rc` | `if (R[rc] != 0) R[ra] = R[rb]` |
+| op | 命令 | 意味 | 動作 |
+|---|---|---|---|
+| 0x11 | `addu ra, rb, rc` | 加算（add unsigned） | `R[ra] = R[rb] + R[rc]` |
+| 0x12 | `subu ra, rb, rc` | 減算（subtract unsigned） | `R[ra] = R[rb] - R[rc]` |
+| 0x13 | `add  ra, rb, rc` | 加算、オーバーフロー検出あり（add） | `addu` と同じ。符号付きオーバーフローを `sw` の V ビットに記録 |
+| 0x14 | `sub  ra, rb, rc` | 減算、オーバーフロー検出あり（subtract） | `subu` と同じ。符号付きオーバーフローを `sw` の V ビットに記録 |
+| 0x15 | `clz  ra, rb` | 先頭の 0 を数える（count leading zeros） | `R[ra]` = `R[rb]` の上位に連続する 0 のビット数 |
+| 0x16 | `clo  ra, rb` | 先頭の 1 を数える（count leading ones） | `R[ra]` = `R[rb]` の上位に連続する 1 のビット数 |
+| 0x17 | `mul  ra, rb, rc` | 乗算、下位 32 ビット（multiply） | `R[ra] = R[rb] * R[rc]` の下位 32 ビット |
+| 0x18 | `and  ra, rb, rc` | 論理積（and） | `R[ra] = R[rb] & R[rc]` |
+| 0x19 | `or   ra, rb, rc` | 論理和（or） | `R[ra] = R[rb] \| R[rc]` |
+| 0x1a | `xor  ra, rb, rc` | 排他的論理和（xor） | `R[ra] = R[rb] ^ R[rc]` |
+| 0x1b | `nor  ra, rb, rc` | 否定論理和（nor） | `R[ra] = ~(R[rb] \| R[rc])` |
+| 0x28 | `slt  ra, rb, rc` | 小さければ 1（set on less than） | `R[ra] = (R[rb] < R[rc]) ? 1 : 0`（符号付き） |
+| 0x29 | `sltu ra, rb, rc` | 小さければ 1、符号なし（set on less than unsigned） | `R[ra] = (R[rb] < R[rc]) ? 1 : 0`（符号なし） |
+| 0x0a | `movz ra, rb, rc` | 0 なら転送（move if zero） | `if (R[rc] == 0) R[ra] = R[rb]` |
+| 0x0b | `movn ra, rb, rc` | 0 でなければ転送（move if not zero） | `if (R[rc] != 0) R[ra] = R[rb]` |
 
 レジスタ間のコピー専用の命令は無く、`addu $dst, $src, $zero` を使います。
 
@@ -135,18 +137,18 @@ ori $v0, $v0, 0x5678    # v0 = 0x12345678
 
 シフト量は下位 5 ビット（0〜31）だけが有効です。
 
-| op | 命令 | 動作 |
-|---|---|---|
-| 0x1c | `rol ra, rb, cx` | 左ローテート（即値） |
-| 0x1d | `ror ra, rb, cx` | 右ローテート（即値） |
-| 0x1e | `shl ra, rb, cx` | `R[ra] = R[rb] << cx` |
-| 0x1f | `shr ra, rb, cx` | `R[ra] = R[rb] >> cx`（論理シフト） |
-| 0x20 | `sra ra, rb, cx` | `R[ra] = R[rb] >> cx`（算術シフト） |
-| 0x21 | `srav ra, rb, rc` | 算術右シフト（シフト量は `R[rc]`） |
-| 0x22 | `shlv ra, rb, rc` | 左シフト（シフト量は `R[rc]`） |
-| 0x23 | `shrv ra, rb, rc` | 論理右シフト（シフト量は `R[rc]`） |
-| 0x24 | `rolv ra, rb, rc` | 左ローテート（シフト量は `R[rc]`） |
-| 0x25 | `rorv ra, rb, rc` | 右ローテート（シフト量は `R[rc]`） |
+| op | 命令 | 意味 | 動作 |
+|---|---|---|---|
+| 0x1c | `rol ra, rb, cx` | 左ローテート（rotate left） | 左ローテート（即値） |
+| 0x1d | `ror ra, rb, cx` | 右ローテート（rotate right） | 右ローテート（即値） |
+| 0x1e | `shl ra, rb, cx` | 左シフト（shift left） | `R[ra] = R[rb] << cx` |
+| 0x1f | `shr ra, rb, cx` | 論理右シフト（shift right） | `R[ra] = R[rb] >> cx`（論理シフト） |
+| 0x20 | `sra ra, rb, cx` | 算術右シフト（shift right arithmetic） | `R[ra] = R[rb] >> cx`（算術シフト） |
+| 0x21 | `srav ra, rb, rc` | 算術右シフト、シフト量はレジスタ（shift right arithmetic variable） | 算術右シフト（シフト量は `R[rc]`） |
+| 0x22 | `shlv ra, rb, rc` | 左シフト、シフト量はレジスタ（shift left variable） | 左シフト（シフト量は `R[rc]`） |
+| 0x23 | `shrv ra, rb, rc` | 論理右シフト、シフト量はレジスタ（shift right variable） | 論理右シフト（シフト量は `R[rc]`） |
+| 0x24 | `rolv ra, rb, rc` | 左ローテート、回転量はレジスタ（rotate left variable） | 左ローテート（シフト量は `R[rc]`） |
+| 0x25 | `rorv ra, rb, rc` | 右ローテート、回転量はレジスタ（rotate right variable） | 右ローテート（シフト量は `R[rc]`） |
 
 `rolv`／`rorv` の回転量が 32 を超える場合の動作は `cpu0.v` の実装に依存するので、バックエンドは回転量を `andi` で 0〜31 に切り詰めてから渡します。
 
@@ -154,11 +156,11 @@ ori $v0, $v0, 0x5678    # v0 = 0x12345678
 
 分岐先は「次の命令のアドレス + オフセット」です。オフセットはバイト単位です。
 
-| op | 形式 | 命令 | 動作 | 遅延スロット |
-|---|---|---|---|---|
-| 0x36 | J | `jmp cx` | `pc = next + sext(cx)` | **なし** |
-| 0x37 | L | `beq ra, rb, cx` | `if (R[ra] == R[rb]) pc = next + sext(cx)` | あり |
-| 0x38 | L | `bne ra, rb, cx` | `if (R[ra] != R[rb]) pc = next + sext(cx)` | あり |
+| op | 形式 | 命令 | 意味 | 動作 | 遅延スロット |
+|---|---|---|---|---|---|
+| 0x36 | J | `jmp cx` | 無条件ジャンプ（jump） | `pc = next + sext(cx)` | **なし** |
+| 0x37 | L | `beq ra, rb, cx` | 等しければ分岐（branch if equal） | `if (R[ra] == R[rb]) pc = next + sext(cx)` | あり |
+| 0x38 | L | `bne ra, rb, cx` | 等しくなければ分岐（branch if not equal） | `if (R[ra] != R[rb]) pc = next + sext(cx)` | あり |
 
 `beq`／`bne` は ±32KB、`jmp` は ±8MB まで届きます。大小比較で分岐したいときは `slt` 系の結果を `zero` と比べます。
 
@@ -181,12 +183,12 @@ skip:
 
 ### 呼び出し／復帰
 
-| op | 形式 | 命令 | 動作 | 遅延スロット |
-|---|---|---|---|---|
-| 0x3b | J | `jsub cx` | `lr = next + 4; pc = next + sext(cx)` | あり |
-| 0x39 | A | `jalr rb` | `lr = next + 4; pc = R[rb]`（エンコード上は ra = 14 固定） | あり |
-| 0x3c | A | `ret ra` | `pc = R[ra]` | あり |
-| 0x3c | A | `jr ra` | `ret` の別名（機械語は同じ） | あり |
+| op | 形式 | 命令 | 意味 | 動作 | 遅延スロット |
+|---|---|---|---|---|---|
+| 0x3b | J | `jsub cx` | サブルーチン呼び出し（jump to subroutine） | `lr = next + 4; pc = next + sext(cx)` | あり |
+| 0x39 | A | `jalr rb` | レジスタ間接の呼び出し（jump and link register） | `lr = next + 4; pc = R[rb]`（エンコード上は ra = 14 固定） | あり |
+| 0x3c | A | `ret ra` | サブルーチンから復帰（return） | `pc = R[ra]` | あり |
+| 0x3c | A | `jr ra` | レジスタ間接ジャンプ（jump register） | `ret` の別名（機械語は同じ） | あり |
 
 戻りアドレス（`lr`）は「遅延スロットの次の命令」、つまり呼び出し命令のアドレス + 8 です。
 
@@ -198,42 +200,42 @@ skip:
 
 ### 乗除算（A 型）
 
-| op | 命令 | 動作 |
-|---|---|---|
-| 0x41 | `mult  ra, rb` | `hi:lo = R[ra] * R[rb]`（符号付き 64 ビット） |
-| 0x42 | `multu ra, rb` | `hi:lo = R[ra] * R[rb]`（符号なし 64 ビット） |
-| 0x43 | `div   ra, rb` | `lo = R[ra] / R[rb]; hi = R[ra] % R[rb]`（符号付き） |
-| 0x44 | `divu  ra, rb` | `lo = R[ra] / R[rb]; hi = R[ra] % R[rb]`（符号なし） |
-| 0x46 | `mfhi ra` | `R[ra] = hi` |
-| 0x47 | `mflo ra` | `R[ra] = lo` |
-| 0x48 | `mthi ra` | `hi = R[ra]` |
-| 0x49 | `mtlo ra` | `lo = R[ra]` |
+| op | 命令 | 意味 | 動作 |
+|---|---|---|---|
+| 0x41 | `mult  ra, rb` | 乗算、64 ビットの積（multiply） | `hi:lo = R[ra] * R[rb]`（符号付き 64 ビット） |
+| 0x42 | `multu ra, rb` | 乗算、64 ビットの積、符号なし（multiply unsigned） | `hi:lo = R[ra] * R[rb]`（符号なし 64 ビット） |
+| 0x43 | `div   ra, rb` | 除算（divide） | `lo = R[ra] / R[rb]; hi = R[ra] % R[rb]`（符号付き） |
+| 0x44 | `divu  ra, rb` | 除算、符号なし（divide unsigned） | `lo = R[ra] / R[rb]; hi = R[ra] % R[rb]`（符号なし） |
+| 0x46 | `mfhi ra` | HI から転送（move from HI） | `R[ra] = hi` |
+| 0x47 | `mflo ra` | LO から転送（move from LO） | `R[ra] = lo` |
+| 0x48 | `mthi ra` | HI へ転送（move to HI） | `hi = R[ra]` |
+| 0x49 | `mtlo ra` | LO へ転送（move to LO） | `lo = R[ra]` |
 
 0 で割った場合の結果は `cpu0.v` では不定です（cpu0sim は `lo = 0xffffffff`、`hi = 被除数` とします）。Swift は割り算の前に除数を検査するので、コンパイルされたコードが 0 で割ることはありません。
 
 ### その他
 
-| op | 命令 | 動作 |
-|---|---|---|
-| 0x00 | `nop` | 何もしない |
-| 0x50 | `mfc0 ra, rb` | `R[ra] = C0[rb]`（`$pc` または `$epc`） |
-| 0x51 | `mtc0 ra, rb` | `C0[ra] = R[rb]` |
-| 0x52 | `c0mov ra, rb` | `C0[ra] = C0[rb]` |
+| op | 命令 | 意味 | 動作 |
+|---|---|---|---|
+| 0x00 | `nop` | 何もしない（no operation） | — |
+| 0x50 | `mfc0 ra, rb` | C0 レジスタから転送（move from C0） | `R[ra] = C0[rb]`（`$pc` または `$epc`） |
+| 0x51 | `mtc0 ra, rb` | C0 レジスタへ転送（move to C0） | `C0[ra] = R[rb]` |
+| 0x52 | `c0mov ra, rb` | C0 レジスタ間の転送（move between C0） | `C0[ra] = C0[rb]` |
 
 ### cpu032I 固有の命令（アセンブラ専用）
 
 オリジナルの Cpu0 には、比較結果をフラグに入れて分岐する方式（cpu032I）と、`slt` + `beq`／`bne` を使う方式（cpu032II）の 2 つの命令セットがあります。このバックエンドのコード生成は cpu032II 方式だけを使います。cpu032I の命令は、アセンブラ・逆アセンブラ・シミュレータでだけ扱えます。
 
-| op | 形式 | 命令 | 動作 |
-|---|---|---|---|
-| 0x2a | A | `cmp rb, rc` | `sw` の N = (`R[rb] < R[rc]`、符号付き)、Z = (`R[rb] == R[rc]`) |
-| 0x2b | A | `cmpu rb, rc` | 同上（符号なし比較） |
-| 0x30 | J | `jeq cx` | Z なら分岐（以下 6 つは遅延スロットあり） |
-| 0x31 | J | `jne cx` | Z でなければ分岐 |
-| 0x32 | J | `jlt cx` | N なら分岐 |
-| 0x33 | J | `jgt cx` | N でも Z でもなければ分岐 |
-| 0x34 | J | `jle cx` | N または Z なら分岐 |
-| 0x35 | J | `jge cx` | N でなければ分岐 |
+| op | 形式 | 命令 | 意味 | 動作 |
+|---|---|---|---|---|
+| 0x2a | A | `cmp rb, rc` | 比較（compare） | `sw` の N = (`R[rb] < R[rc]`、符号付き)、Z = (`R[rb] == R[rc]`) |
+| 0x2b | A | `cmpu rb, rc` | 比較、符号なし（compare unsigned） | 同上（符号なし比較） |
+| 0x30 | J | `jeq cx` | 等しければジャンプ（jump if equal） | Z なら分岐（以下 6 つは遅延スロットあり） |
+| 0x31 | J | `jne cx` | 等しくなければジャンプ（jump if not equal） | Z でなければ分岐 |
+| 0x32 | J | `jlt cx` | 小さければジャンプ（jump if less than） | N なら分岐 |
+| 0x33 | J | `jgt cx` | 大きければジャンプ（jump if greater than） | N でも Z でもなければ分岐 |
+| 0x34 | J | `jle cx` | 以下ならジャンプ（jump if less or equal） | N または Z なら分岐 |
+| 0x35 | J | `jge cx` | 以上ならジャンプ（jump if greater or equal） | N でなければ分岐 |
 
 `sw` のビット割り当て: bit 0 = N、bit 1 = Z、bit 3 = V。
 
