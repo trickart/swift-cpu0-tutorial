@@ -1,0 +1,67 @@
+#!/bin/bash
+# cpu0-verilog: Cpu0 の実行ファイルを、オリジナルの Verilog 実装で実行する。
+#
+#   使い方: scripts/cpu0-verilog [-q] program.elf
+#
+#     -q   Verilog シミュレータ自身のメッセージ (サイクル数など) を表示せず、
+#          プログラムの出力だけを表示する
+#
+#   環境変数 CPU0_VERILOG_TIMEOUT (秒、既定 600) を超えたら打ち切る。
+#
+# ref/lbd/lbdex/verilog/cpu0.v を一切変更せずに、Icarus Verilog (iverilog) で
+# 動かす。cpu0.v は実行ファイルを次の形で受け取る:
+#
+#   cpu0.hex     メモリの 0 番地から順に並べたバイト列 (16 進テキスト)
+#   cpu0.config  エンディアンの設定 (1 = リトルエンディアン)
+#
+# なので、ELF から中身だけを取り出して (llvm-objcopy -O binary)、
+# 16 進テキストに変換する。
+set -euo pipefail
+source "$(dirname "$0")/env.sh"
+
+quiet=0
+if [[ "${1:-}" == -q ]]; then
+  quiet=1
+  shift
+fi
+elf="${1:?使い方: cpu0-verilog [-q] program.elf}"
+
+command -v iverilog > /dev/null || {
+  echo "iverilog が見つかりません (brew install icarus-verilog)" >&2
+  exit 125
+}
+
+# cpu0.v をコンパイルする (初回だけ)。
+# -D CPU0II: slt / beq / bne などの cpu032II 命令を有効にする
+sim="$CPU0_ROOT/build/verilog/cpu0IIs"
+if [[ ! -f "$sim" || "$CPU0_VERILOG_SRC" -nt "$sim" ]]; then
+  mkdir -p "$(dirname "$sim")"
+  iverilog -D CPU0II -o "$sim" "$CPU0_VERILOG_SRC"
+fi
+
+# cpu0.v は cpu0.hex と cpu0.config をカレントディレクトリから読む
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+"$CPU0_LLVM_BIN/llvm-objcopy" -O binary "$elf" "$work/cpu0.bin"
+od -An -v -tx1 "$work/cpu0.bin" > "$work/cpu0.hex"
+echo 1 > "$work/cpu0.config"
+
+# 暴走したプログラムを Verilog で動かすと、cpu0.v 自身の打ち切り
+# (1 億 5 千万クロック) まで 1 時間以上かかる。こちらで時間制限をかける。
+: "${CPU0_VERILOG_TIMEOUT:=600}"
+vvp() { perl -e 'alarm shift; exec @ARGV' "$CPU0_VERILOG_TIMEOUT" vvp "$@"; }
+
+cd "$work"
+if [[ $quiet -eq 1 ]]; then
+  # プログラムの出力の前後に付く、シミュレータ自身のメッセージを取り除く。
+  #   先頭: "WARNING: ... $readmemh(cpu0.hex): Not enough words ..."
+  #         (cpu0.hex が 16MB より小さいという iverilog の警告)
+  #         "taskInterrupt(001)" (リセットの表示)
+  #   末尾: "total cpu cycles = ..." 以降
+  vvp -n "$sim" 2> /dev/null |
+    sed -e '1,2{/^WARNING: .*readmemh/d;/^taskInterrupt(/d;}' \
+        -e '/^total cpu cycles = /,$d'
+else
+  vvp -n "$sim"
+fi

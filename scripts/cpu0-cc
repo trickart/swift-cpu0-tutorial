@@ -1,0 +1,38 @@
+#!/bin/bash
+# cpu0-cc: C のソースを Cpu0 用の実行ファイルにする。
+#
+#   使い方: scripts/cpu0-cc [clang のオプション...] -o out.elf a.c b.c ...
+#
+# やっていること:
+#   1. clang で各 .c / .S を Cpu0 のオブジェクトファイルにする
+#   2. ld.lld で crt0.o・libc.a・libbuiltins.a とリンクする
+set -euo pipefail
+source "$(dirname "$0")/env.sh"
+
+out=a.elf
+flags=()
+sources=()
+objects=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *.c|*.S|*.s) sources+=("$1"); shift ;;
+    *.o) objects+=("$1"); shift ;;
+    *) flags+=("$1"); shift ;;
+  esac
+done
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+for src in ${sources[@]+"${sources[@]}"}; do
+  obj="$tmp/$(basename "${src%.*}").o"
+  "$CPU0_LLVM_BIN/clang" --target="$CPU0_TARGET" -ffreestanding -O2 \
+    -isystem "$CPU0_ROOT/runtime/include" \
+    ${flags[@]+"${flags[@]}"} -c "$src" -o "$obj"
+  objects+=("$obj")
+done
+
+"$CPU0_LLVM_BIN/ld.lld" -T "$CPU0_ROOT/runtime/cpu0.ld" -o "$out" \
+  "$CPU0_RUNTIME/crt0.o" "${objects[@]}" \
+  "$CPU0_RUNTIME/libc.a" "$CPU0_RUNTIME/libbuiltins.a"

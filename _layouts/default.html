@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="{{ site.lang }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% if page.title and page.url != "/" %}{{ page.title | escape }} | {% endif %}{{ site.title | escape }}</title>
+<meta name="description" content="{{ site.description | escape }}">
+<link rel="stylesheet" href="{{ '/assets/site.css' | relative_url }}">
+</head>
+<body>
+{%- assign chapters = site.pages | where_exp: "p", "p.path contains 'docs/'" | sort: "path" -%}
+<header class="site-header">
+  <a class="site-title" href="{{ '/' | relative_url }}">{{ site.title | escape }}</a>
+  <a class="repo-link" href="https://github.com/{{ site.repository }}">GitHub</a>
+</header>
+<div class="layout">
+  <nav class="sidebar" aria-label="目次">
+    <details class="toc" open>
+      <summary>目次</summary>
+      <ul>
+        <li><a href="{{ '/' | relative_url }}"{% if page.url == "/" %} aria-current="page"{% endif %}>はじめに</a></li>
+        {%- for c in chapters %}
+        <li><a href="{{ c.url | relative_url }}"{% if c.url == page.url %} aria-current="page"{% endif %}>{{ c.title | escape }}</a></li>
+        {%- endfor %}
+      </ul>
+    </details>
+  </nav>
+  <main>
+    <article>
+{{ content }}
+    </article>
+    {%- for c in chapters -%}
+      {%- if c.url == page.url -%}
+        {%- assign prev_index = forloop.index0 | minus: 1 -%}
+        {%- assign next_index = forloop.index0 | plus: 1 -%}
+        <nav class="pager" aria-label="前後の章">
+          {%- if prev_index >= 0 -%}
+            {%- assign prev = chapters[prev_index] -%}
+            <a class="prev" href="{{ prev.url | relative_url }}"><span>前の章</span>{{ prev.title | escape }}</a>
+          {%- else -%}
+            <a class="prev" href="{{ '/' | relative_url }}"><span>前へ</span>はじめに</a>
+          {%- endif -%}
+          {%- if next_index < chapters.size -%}
+            {%- assign next = chapters[next_index] -%}
+            <a class="next" href="{{ next.url | relative_url }}"><span>次の章</span>{{ next.title | escape }}</a>
+          {%- endif -%}
+        </nav>
+      {%- endif -%}
+    {%- endfor -%}
+    {%- if page.url == "/" and chapters.size > 0 -%}
+      {%- assign first = chapters[0] -%}
+      <nav class="pager" aria-label="最初の章">
+        <a class="next" href="{{ first.url | relative_url }}"><span>最初の章</span>{{ first.title | escape }}</a>
+      </nav>
+    {%- endif -%}
+    <footer>
+      <a href="https://github.com/{{ site.repository }}/blob/main/{{ page.path }}">このページのソース</a>
+    </footer>
+  </main>
+</div>
+<script>
+// 画面が狭いときは目次を畳んでおく
+if (window.matchMedia("(max-width: 860px)").matches) {
+  document.querySelector("details.toc").removeAttribute("open");
+}
+</script>
+</body>
+</html>

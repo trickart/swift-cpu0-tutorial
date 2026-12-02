@@ -1,0 +1,38 @@
+diff --git a/cmake/modules/SwiftSetIfArchBitness.cmake b/cmake/modules/SwiftSetIfArchBitness.cmake
+index a4b54574..f8aebb5b 100644
+--- a/cmake/modules/SwiftSetIfArchBitness.cmake
++++ b/cmake/modules/SwiftSetIfArchBitness.cmake
+@@ -25,6 +25,7 @@ function(set_if_arch_bitness var_name)
+      "${SIA_ARCH}" STREQUAL "armv8.1m.main" OR
+      "${SIA_ARCH}" STREQUAL "m68k" OR
+      "${SIA_ARCH}" STREQUAL "riscv32" OR
++     "${SIA_ARCH}" STREQUAL "cpu0el" OR
+      "${SIA_ARCH}" STREQUAL "wasm32" OR
+      "${SIA_ARCH}" STREQUAL "powerpc")
+     set("${var_name}" "${SIA_CASE_32_BIT}" PARENT_SCOPE)
+diff --git a/lib/Basic/LangOptions.cpp b/lib/Basic/LangOptions.cpp
+index ac7f9bdb..7f9800a2 100644
+--- a/lib/Basic/LangOptions.cpp
++++ b/lib/Basic/LangOptions.cpp
+@@ -104,7 +104,8 @@ static const SupportedConditionalValue SupportedConditionalCompilationArches[] =
+   "wasm32",
+   "riscv32",
+   "riscv64",
+-  "avr"
++  "avr",
++  "cpu0",
+ };
+ 
+ static const SupportedConditionalValue SupportedConditionalCompilationEndianness[] = {
+@@ -639,6 +640,11 @@ std::pair<bool, bool> LangOptions::setTarget(llvm::Triple triple) {
+   case llvm::Triple::ArchType::avr:
+     addPlatformConditionValue(PlatformConditionKind::Arch, "avr");
+     break;
++  case llvm::Triple::ArchType::cpu0el:
++    // Cpu0: 学習用の 32 ビット RISC (リトルエンディアン)。
++    // トリプルは cpu0el だが、#if arch() の名前は cpu0 とする。
++    addPlatformConditionValue(PlatformConditionKind::Arch, "cpu0");
++    break;
+   default:
+     UnsupportedArch = true;
+ 

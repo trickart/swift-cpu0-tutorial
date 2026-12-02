@@ -1,0 +1,26 @@
+# GitHub Pages (Jekyll) の設定。
+# リポジトリのルートをそのままサイトのソースにしている:
+#   README.md   → トップページ (jekyll-readme-index)
+#   docs/*.md   → 各章 (jekyll-optional-front-matter により front matter 不要)
+# Markdown 同士の相対リンクは jekyll-relative-links が URL に変換する。
+title: Cpu0 で Swift を動かす
+description: 架空の CPU「Cpu0」を LLVM に移植し、Swift をコンパイルして動かすまでの学習用資料
+lang: ja
+baseurl: /swift-cpu0-tutorial
+repository: trickart/swift-cpu0-tutorial
+
+markdown: kramdown
+kramdown:
+  input: GFM
+  syntax_highlighter: rouge
+
+# 資料以外 (ソースコードやスクリプト) はサイトにコピーしない
+exclude:
+  - sim
+  - runtime
+  - scripts
+  - examples
+  - patches
+  - build
+  - swift-project
+  - ref

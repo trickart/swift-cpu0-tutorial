@@ -1,0 +1,50 @@
+#!/bin/bash
+# cpu0-swiftc: Swift のソースを Cpu0 用の実行ファイルにする。
+#
+#   使い方: scripts/cpu0-swiftc [swiftc のオプション...] -o out.elf a.swift b.swift ...
+#
+# やっていること:
+#   1. 自前ビルドした swiftc で Embedded Swift としてコンパイルする
+#   2. ld.lld で crt0.o・libc.a・libbuiltins.a などとリンクする
+set -euo pipefail
+source "$(dirname "$0")/env.sh"
+
+out=a.elf
+flags=()
+sources=()
+objects=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *.swift) sources+=("$1"); shift ;;
+    *.o) objects+=("$1"); shift ;;
+    *) flags+=("$1"); shift ;;
+  esac
+done
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+# -enable-experimental-feature Embedded
+#     Embedded Swift (ランタイムをほとんど必要としないサブセット) として
+#     コンパイルする。
+# -wmo
+#     モジュール全体を一度にコンパイルする。Embedded Swift では必須
+#     (ジェネリクスを全て特殊化するため)。
+# -Osize
+#     コードサイズ優先の最適化。
+# 「legacy driver」の警告は、swift-driver を別途ビルドしていないために出る
+# もので、無害なので取り除く。
+"$CPU0_SWIFT_BIN/swiftc" -target "$CPU0_TARGET" \
+  -enable-experimental-feature Embedded -wmo -Osize \
+  ${flags[@]+"${flags[@]}"} \
+  -c "${sources[@]}" -o "$tmp/swift.o" \
+  2> >(grep -v 'using (deprecated) legacy driver' >&2)
+objects+=("$tmp/swift.o")
+
+# libswiftUnicodeDataTables.a は文字列の比較やハッシュなど、Unicode の
+# 性質を参照する処理を使ったときだけ必要になる。
+"$CPU0_LLVM_BIN/ld.lld" -T "$CPU0_ROOT/runtime/cpu0.ld" -o "$out" \
+  "$CPU0_RUNTIME/crt0.o" "${objects[@]}" \
+  "$CPU0_SWIFT_BIN/../lib/swift/embedded/$CPU0_TARGET/libswiftUnicodeDataTables.a" \
+  "$CPU0_RUNTIME/libc.a" "$CPU0_RUNTIME/libbuiltins.a"

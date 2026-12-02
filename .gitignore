@@ -1,0 +1,11 @@
+# 取得したソースとビルド生成物は巨大なので管理対象にしない
+# (scripts/fetch-sources.sh と scripts/build-*.sh で再現できる)
+/swift-project/
+/build/
+/ref/
+/sim/.build/
+.DS_Store
+
+# GitHub Pages (Jekyll) のローカルビルド生成物
+/_site/
+/.jekyll-cache/
