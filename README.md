@@ -125,3 +125,12 @@ Swift のテストは、整数・浮動小数点演算、構造体、クラス�
 - 遅延スロットは常に `nop` で埋めます（有用な命令を移す最適化はしていません）。
 
 CPU の仕様は Verilog 実装と互換ですが、引数の渡し方などのソフトウェア側の約束（ABI）は、オリジナルのチュートリアルのコンパイラとは一部異なります。違いは [docs/01-cpu0-isa.md](docs/01-cpu0-isa.md#lbd-との違い) にまとめています。
+
+## ライセンス
+
+| 対象 | ライセンス |
+|---|---|
+| `patches/`（LLVM／clang／lld／Swift への変更） | LLVM 本体と同じ [Apache License v2.0 with LLVM Exceptions](patches/LICENSE.TXT) |
+| 上記以外（`docs/` の資料、`sim/`、`runtime/`、`scripts/`、`examples/` など） | [MIT License](LICENSE) |
+
+`scripts/fetch-sources.sh` で取得する LLVM、Swift、オリジナルの Cpu0 チュートリアル（lbd）は、このリポジトリには含まれていません。それぞれのライセンスに従います。
