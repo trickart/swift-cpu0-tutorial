@@ -218,7 +218,7 @@ static std::string computeDataLayout(const Triple &TT) {
 }
 ```
 
-データレイアウト文字列は、型のサイズとアラインメントを LLVM に伝えます。**clang 側（`clang/lib/Basic/Targets/Cpu0.h`）と完全に同じ文字列でなければなりません**。食い違うと「clang が出力した IR のレイアウトが、バックエンドの想定と違う」というアサーションで止まります。
+データレイアウト文字列は、型のサイズとアラインメントを LLVM に伝えます。**clang 側（`clang/lib/Basic/Targets/Cpu0.h`）と完全に同じ文字列でなければなりません**。食い違うと、clang がコードを出力した後で `backend data layout '...' does not match expected target description '...'` というエラーを出します（`clang/lib/CodeGen/BackendUtil.cpp`）。
 
 **確認**: バックエンド側と clang 側の文字列をそれぞれ表示して、一致していることを確かめます。`llc` は、データレイアウトの指定が無い IR にはバックエンドのものを補うので、`-stop-after` で出力した IR に現れます（`t.ll` は `target datalayout` の行を持たない IR なら何でも構いません）。
 
@@ -384,8 +384,12 @@ setOperationAction(ISD::GlobalAddress, MVT::i32, Custom);
 **既定値が `Legal`** である点に注意してください。パターンを書いていない演算を `Legal` のままにしておくと、命令選択の段階で次のエラーになります。
 
 ```
-LLVM ERROR: Cannot select: t5: i32 = cttz t2
+LLVM ERROR: Cannot select: t7: i32 = cttz t2
+  t2: i32,ch = CopyFromReg t0, Register:i32 %0
+In function: f
 ```
+
+（`Cpu0ISelLowering.cpp` から `ISD::CTTZ` の `Expand` の指定を外し、後の「確認」に載せた `cttz` の IR をコンパイルしたときの出力です。）
 
 このエラーが出たら、(a) td にパターンを足す、(b) `Expand` にする、(c) `Custom` にして自分で変換する、のいずれかで対処します。Cpu0 での主な指定は次のとおりです。
 
@@ -461,7 +465,7 @@ MachineInstr       LUi target-flags(cpu0-abs-hi) @g
         ↓ Cpu0MCInstLower
 MCInst             LUi  %hi(g)                    (MCSpecifierExpr, S_ABS_HI)
         ↓ Cpu0MCCodeEmitter
-機械語 + Fixup     0f 40 00 00 + fixup_Cpu0_HI16
+機械語 + Fixup     00 00 40 0f + fixup_Cpu0_HI16  (下位バイトから。即値の欄は Fixup が後で埋める)
         ↓ Cpu0ELFObjectWriter
 再配置             R_CPU0_HI16 g
 ```

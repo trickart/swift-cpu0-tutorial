@@ -430,5 +430,5 @@ $ build/llvm/bin/llvm-objdump -d hello.elf       # 再配置なし、アドレ�
   ```
   error: backend data layout '...' does not match expected target description '...'
   ```
-- lld は、再配置の種類を 1 つずつ足していけます。未対応の再配置に出会うと `unrecognized relocation` というエラーが出るので、そのたびに足す進め方で構いません。
+- lld は、再配置の種類を 1 つずつ足していけます。未対応の再配置に出会うと `unknown relocation (99) against symbol ...` というエラーが出るので（`getRelExpr()` の `default`。括弧の中は再配置の番号）、そのたびに足す進め方で構いません。`getRelExpr()` にだけ足して `relocate()` に足し忘れた場合は、`unrecognized relocation` というエラーになります。
 - `R_CPU0_PC32` は、C のコードではまず出てきませんが、Swift のメタデータやデバッグ情報が「相対アドレス」を使うときに必要になります。
