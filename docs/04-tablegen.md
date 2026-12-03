@@ -324,6 +324,20 @@ Cpu0 の除算は結果が `HI`／`LO` に入るので、「`ra = rb / rc`」と
 
 `Defs = [HI, LO]` は「この命令は `HI` と `LO` を暗黙に書き換える」という宣言です。
 
+関数からの復帰も擬似命令です。
+
+```tablegen
+def Cpu0Ret : SDNode<"Cpu0ISD::RET_GLUE", SDTNone,
+                     [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
+
+let isReturn = 1, isTerminator = 1, isBarrier = 1, hasCtrlDep = 1 in
+  def RetLR : Cpu0Pseudo<(outs), (ins), [(Cpu0Ret)]>;
+```
+
+実際の復帰命令は `ret $lr`（`RET`）ですが、`RET` はレジスタを 1 つオペランドに取り、パターンを持ちません。`LowerReturn()` が作る `Cpu0ISD::RET_GLUE` ノード（[Cpu0 固有の DAG ノード](#cpu0-固有の-dag-ノード)）を受け止めるのは、オペランドなしの `RetLR` です。これもレジスタ割り付けの後で `ret $lr` に展開します（[08 章](08-instrinfo-branches.md)）。
+
+`RetLR` が無いと `RET_GLUE` にマッチするパターンが 1 つも無くなり、`ret void` だけの関数でも命令選択が `Cannot select` で失敗します。最小構成のバックエンドでも必要な定義です。
+
 ### 命令の属性
 
 ```tablegen
