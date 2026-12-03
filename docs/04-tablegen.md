@@ -58,9 +58,17 @@ class Cpu0Reg<bits<16> Enc, string n> : Register<n> {
 
 def ZERO : Cpu0Reg<0,  "zero">, DwarfRegNum<[0]>;
 def AT   : Cpu0Reg<1,  "at">,   DwarfRegNum<[1]>;
-...
+...                                             // V0 〜 FP も同様
 def SP   : Cpu0Reg<13, "sp">,   DwarfRegNum<[13]>;
+def LR   : Cpu0Reg<14, "lr">,   DwarfRegNum<[14]>;
+def SW   : Cpu0Reg<15, "sw">,   DwarfRegNum<[15]>;
+
+// mult/div の結果が入るレジスタ
+def HI   : Cpu0Reg<0, "hi">, DwarfRegNum<[18]>;
+def LO   : Cpu0Reg<0, "lo">, DwarfRegNum<[19]>;
 ```
+
+汎用レジスタは `ZERO` から `SW` までの 16 個です（抜粋では途中を省略しています）。`HI`／`LO` は命令のレジスタ欄にエンコードされないので、`Enc` は使われません。
 
 - `def` の名前（`SP`）が C++ の列挙値 `Cpu0::SP` になります。
 - 文字列（`"sp"`）がアセンブリでの名前です。
