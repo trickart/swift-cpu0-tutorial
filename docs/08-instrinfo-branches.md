@@ -42,6 +42,37 @@ void Cpu0InstrInfo::storeRegToStackSlot(...) const {
 
 `getKillRegState(KillSrc)` は「このレジスタの値はここで使い終わり」という印（kill フラグ）を付けます。レジスタの生存区間を追跡するパスが使う情報で、間違えると `-verify-machineinstrs` がエラーを出します。
 
+**確認**: 引数を呼び出しの後まで保持する関数をコンパイルします。レジスタ割り付けの直後（`virtregrewriter` の後）に残っている `COPY` が、最終的なアセンブリで `addu $s0, $a0, $zero` になっていれば `copyPhysReg()` が、`s0` と `lr` の `st`／`ld` が対になっていれば退避と復帰が動いています。`-verify-machineinstrs` を付けて何もエラーが出なければ、kill フラグなどにも矛盾はありません。
+
+```console
+$ scripts/build-llvm.sh llc
+$ cat t.ll
+declare i32 @g()
+define i32 @f(i32 %x) {
+  %r = call i32 @g()
+  %s = add i32 %r, %x
+  ret i32 %s
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -print-after=virtregrewriter t.ll -o /dev/null 2>&1 | grep COPY
+16B	  $s0 = COPY $a0
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -verify-machineinstrs t.ll -o -
+f:
+	addiu	$sp, $sp, -8
+	st	$lr, 4($sp)
+	st	$s0, 0($sp)
+	addu	$s0, $a0, $zero
+	jsub	g
+	nop
+	addu	$v0, $v0, $s0
+	ld	$s0, 0($sp)
+	ld	$lr, 4($sp)
+	addiu	$sp, $sp, 8
+	ret	$lr
+	nop
+```
+
+（出力は関係する行だけを抜粋しています。以降も、MIR は命令の行、アセンブリはラベルと命令の行だけを載せます。）
+
 ## 擬似命令の展開
 
 ```cpp
@@ -86,6 +117,29 @@ bool Cpu0InstrInfo::expandPostRAPseudo(MachineInstr &MI) const {
 | `PseudoSDIV` など | `div` + `mflo` など | 結果が `HI`／`LO` に入るという事情を、命令選択とレジスタ割り付けから隠したい |
 
 `RetLR` の `copyImplicitOps(MI)` は重要です。`RetLR` には「戻り値レジスタ `$v0` を使う」という暗黙のオペランドが付いています（`LowerReturn()` で付けたもの）。これを新しい命令に引き継がないと、「`$v0` への代入は誰にも使われていない」と判断されて消されてしまうことがあります。
+
+**確認**: 展開を行うパス（`postrapseudos`）の前後の MIR を見比べます。擬似命令が実命令に置き換わっていること、`RET` に `implicit $v0` が引き継がれていることを確かめます。
+
+```console
+$ cat t.ll
+define i32 @f(i32 %a, i32 %b) {
+  %r = sdiv i32 %a, %b
+  ret i32 %r
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf \
+    -print-before=postrapseudos -print-after=postrapseudos t.ll -o /dev/null
+# *** IR Dump Before Post-RA pseudo instruction expansion pass (postrapseudos) ***:
+  $v0 = PseudoSDIV killed $a0, killed $a1, implicit-def dead $hi, implicit-def dead $lo
+  RetLR implicit $v0
+# *** IR Dump After Post-RA pseudo instruction expansion pass (postrapseudos) ***:
+  DIV killed $a0, killed $a1, implicit-def $hi, implicit-def $lo
+  $v0 = MFLO implicit $lo
+  RET $lr, implicit $v0
+```
+
+この時点では、まだ `RET` の後ろに `nop` はありません。遅延スロットは最後のパスで埋められます。
+
+`switch` に `case` を書き忘れた擬似命令は展開されずに残り、アセンブリの出力時に `Cpu0AsmPrinter` の `assert`（`pseudo instruction reached the AsmPrinter`）で止まります。擬似命令を足したら、それを使う IR を最後（`-o -`）までコンパイルして確かめます。
 
 ## 分岐の解析と付け替え
 
@@ -152,6 +206,52 @@ Cpu0 の条件分岐は `beq` と `bne` しか無いので、反転はオペコ�
 .LBB0_2:
 ```
 
+**確認**: 命令選択は、条件分岐を「条件分岐 + `jmp`」の 2 命令で出力します。直後のブロックへの `jmp` が最終的なアセンブリから消えていれば、`analyzeBranch()` と `removeBranch()`／`insertBranch()` が働いています。
+
+```console
+$ cat t.ll
+declare void @g()
+define void @f(i32 %a, i32 %b) {
+  %c = icmp eq i32 %a, %b
+  br i1 %c, label %t, label %e
+t:
+  call void @g()
+  ret void
+e:
+  ret void
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -stop-after=finalize-isel t.ll -o - | grep -E 'BNE|JMP'
+    BNE %0, %1, %bb.2
+    JMP %bb.1
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -verify-machineinstrs t.ll -o -
+f:
+	addiu	$sp, $sp, -8
+	st	$lr, 4($sp)
+	bne	$a0, $a1, .LBB0_2
+	nop
+	jsub	g
+	nop
+.LBB0_2:
+	ld	$lr, 4($sp)
+	addiu	$sp, $sp, 8
+	ret	$lr
+	nop
+```
+
+`-O0` では分岐を整理するパスが動かないので、命令選択が出した `jmp` がそのまま残ります。見比べると効果が分かります（`bne` の前後だけを載せます）。
+
+```console
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -O0 t.ll -o -
+	bne	$a0, $a1, .LBB0_2
+	nop
+	jmp	.LBB0_1
+.LBB0_1:
+	jsub	g
+	nop
+```
+
+条件の反転（`reverseBranchCondition()`）まで含めた確認は、次の節の BranchRelaxation の例が手軽です。`beq` が `bne` + `jmp` に書き換えられるとき、4 つの関数が全て使われます。
+
 ## 届かない分岐: BranchRelaxation
 
 `beq`／`bne` のオフセットは 16 ビット（±32KB）です。関数が大きくなると届かなくなります。Swift はジェネリクスの特殊化やインライン化で大きな関数ができやすいので、対策が必要です。
@@ -193,6 +293,56 @@ bool Cpu0InstrInfo::isBranchOffsetInRange(unsigned BranchOpc,
 
 `jmp` も届かない場合（±8MB を超える）は、レジスタ経由の間接分岐に書き換える `insertIndirectBranch()` が必要ですが、実装していません。メモリが 16MB なので起こらないためです。
 
+**確認**: わざと大きな関数を作ると、動作を確認できます。
+
+```console
+$ scripts/build-llvm.sh clang llvm-objdump
+$ cat > big.c <<'EOF'
+volatile int sink;
+int f(int x) {
+  if (x) {
+#define A sink = 1; sink = 2; sink = 3; sink = 4;
+#define B A A A A A A A A A A
+#define C B B B B B B B B B B
+#define D C C C C C C C C C C
+    D D D
+  }
+  return x;
+}
+EOF
+$ build/llvm/bin/clang --target=cpu0el-none-none-elf -O1 -c big.c -o big.o
+$ build/llvm/bin/llvm-objdump -d big.o | head -12
+00000000 <f>:
+       0: 08 00 40 38  	bne	$a0, $zero, 8 <f+0xc>
+       4: 00 00 00 00  	nop
+       8: 98 bb 00 36  	jmp	48024 <f+0xbba4>
+       c: 00 00 20 0f  	lui	$v0, 0
+       ...
+```
+
+本来は `beq $a0, $zero, <関数の末尾>` の 1 命令（と遅延スロットの `nop`）で済むところですが、分岐先が 48KB 先で届かないため、「条件を反転した `bne` で `jmp` を飛び越える」形に書き換えられています。`bne` には遅延スロットの `nop` が付き、`jmp` には付いていないことにも注目してください。
+
+`-mllvm -debug-only=branch-relaxation` を付けると、パスの動作ログが出ます（アサーション有効のビルドが必要です）。ここに出るブロックの大きさは `getInstSizeInBytes()` と `insertBranch()` の `BytesAdded` を足し合わせたものなので、数え方が正しいかを確かめられます。
+
+```console
+$ build/llvm/bin/clang --target=cpu0el-none-none-elf -O1 -c big.c -o big.o \
+    -mllvm -debug-only=branch-relaxation
+***** BranchRelaxation *****
+  Basic blocks before relaxation
+%bb.0	offset=00000000	size=0x8
+%bb.1	offset=00000008	size=0xbb98
+%bb.2	offset=0000bba0	size=0xc
+Out of range branch to destination %bb.2 from %bb.0 to 48032 offset 48032	BEQ $a0, $zero, %bb.2
+  Insert B to %bb.2, invert condition and change dest. to %bb.1
+  Basic blocks after relaxation
+
+%bb.0	offset=00000000	size=0xc
+%bb.1	offset=0000000c	size=0xbb98
+%bb.2	offset=0000bba4	size=0xc
+```
+
+書き換え前の `%bb.0` は `beq` + `nop` で 8 バイト、書き換え後は `bne` + `nop` + `jmp` で 12（0xc）バイトです。書き換え後の `%bb.2` のオフセット 0xbba4 が、上の逆アセンブル結果の `jmp` の飛び先 `f+0xbba4` と一致していれば、パスの計算と実際の機械語が食い違っていないと言えます。
+
 ## 遅延スロット: `Cpu0DelaySlotFiller.cpp`
 
 Cpu0 の `jmp` 以外の分岐命令（`jsub`、`jalr`、`ret`、`beq`、`bne`）は、分岐先に移る前に**直後の 1 命令を必ず実行します**（[01 章](01-cpu0-isa.md#分岐と遅延スロット)）。コンパイラは、その位置（遅延スロット）に実行されても害の無い命令を置かなければなりません。
@@ -217,6 +367,13 @@ let isCall = 1, hasDelaySlot = 1, Defs = [LR] in {
 ```
 
 `hasDelaySlot` を付けても、LLVM が自動で何かをしてくれるわけではありません。C++ 側から `MI.hasDelaySlot()` で問い合わせられるようになるだけです。
+
+**確認**: 印が付いた命令の一覧を、展開後のレコードから取り出します（`tblgen` は [04 章](04-tablegen.md#書き換えたら確かめる)で定義したシェル関数です）。遅延スロットを持つ命令が漏れなく入っていて、`JMP` が入っていないことを確かめます。`JEQ`〜`JNE` は cpu032I の条件分岐で、コード生成では使いません。
+
+```console
+$ tblgen -print-records | awk '/^def /{d=$2} /bit hasDelaySlot = 1/{print d}' | xargs
+BEQ BNE JALR JEQ JGE JGT JLE JLT JNE JR JSUB RET
+```
 
 ### nop を挿入するパス
 
@@ -266,6 +423,40 @@ void Cpu0PassConfig::addPreEmitPass() {
 
 ここで問題になるのが、直前の `BranchRelaxation` です。`BranchRelaxation` は命令のサイズを足し合わせて分岐の距離を計算しますが、その時点ではまだ `nop` が入っていません。そこで `getInstSizeInBytes()` が、遅延スロットを持つ命令を「`nop` 込みの 8 バイト」と答えるようにしてあります（上のコード）。
 
+**確認**: まず、パスが意図した位置に入っているかを、パスの一覧（`-debug-pass=Structure`）で見ます（入力の `t.ll` は何でも構いません）。
+
+```console
+$ scripts/build-llvm.sh llc
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -debug-pass=Structure t.ll -o /dev/null 2>&1 \
+    | grep -A1 'Branch relaxation'
+      Branch relaxation pass
+      Cpu0 Delay Slot Filler
+```
+
+次に、パスの結果を見ます。[分岐の解析と付け替え](#分岐の解析と付け替え)の確認で使った `t.ll`（`bne`、`jsub`、`ret` を含みます）をコンパイルし、直後のパス（`funclet-layout`）の後の MIR を表示すると、遅延スロットを持つ命令が `{ NOP }` との束になっているのが分かります。
+
+```console
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -print-after=funclet-layout t.ll -o /dev/null 2>&1 \
+    | grep -A2 '{$'
+  BNE killed $a0, killed $a1, %bb.2 {
+    NOP
+  }
+--
+  JSUB @g, <regmask $fp $lr $s0 $s1>, implicit-def dead $lr, implicit-def $sp {
+    NOP
+  }
+--
+  RET $lr {
+    NOP
+  }
+```
+
+束にし忘れていないかは `-verify-machineinstrs` で、束の中身が出力されているかは最終的なアセンブリで確かめます（その節の確認の出力で、`bne`、`jsub`、`ret` の直後に `nop` が並んでいます）。`jmp` に `nop` が付かないことは、`-O0` の出力か、[BranchRelaxation](#届かない分岐-branchrelaxation) の逆アセンブル結果で確かめられます。
+
+```console
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -verify-machineinstrs t.ll -o /dev/null
+```
+
 ### 遅延スロットを活用する最適化
 
 本来、遅延スロットは「分岐で無駄になるはずの 1 命令分を有効に使う」ための仕組みです。分岐の前にある命令を遅延スロットに移せば、`nop` が要らなくなります。
@@ -278,61 +469,19 @@ void Cpu0PassConfig::addPreEmitPass() {
 
 ただし「移しても結果が変わらない命令」を探す必要があります（分岐条件が使うレジスタを書き換えない、など）。MIPS や Sparc のバックエンド（`MipsDelaySlotFiller.cpp`、`Sparc/DelaySlotFiller.cpp`）がこれを行っているので、発展課題として取り組む場合の手本になります。
 
-## 確認
+## まとめて確認する
 
-擬似命令の展開の前後を見比べます。
-
-```console
-$ cat > t.ll <<'EOF'
-define i32 @f(i32 %a, i32 %b) {
-  %r = sdiv i32 %a, %b
-  ret i32 %r
-}
-EOF
-$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf \
-    -print-before=postrapseudos -print-after=postrapseudos t.ll -o /dev/null
-```
-
-```
-# 展開前
-  $v0 = PseudoSDIV killed $a0, killed $a1, implicit-def dead $hi, implicit-def dead $lo
-  RetLR implicit $v0
-
-# 展開後
-  DIV killed $a0, killed $a1, implicit-def $hi, implicit-def $lo
-  $v0 = MFLO implicit $lo
-  RET $lr, implicit $v0
-```
-
-この時点では、まだ `RET` の後ろに `nop` はありません。遅延スロットは最後のパスで埋められます。
-
-BranchRelaxation は、わざと大きな関数を作ると動作を確認できます。
+個々の節の確認が済んだら、この章に対応する回帰テストを流します。`branch.ll` は分岐の命令選択、`delay-slot.ll` は `nop` の挿入、`branch-relax.ll` は BranchRelaxation と遅延スロットの組み合わせを検査します。どれも `-verify-machineinstrs` 付きで実行されます。
 
 ```console
-$ cat > big.c <<'EOF'
-volatile int sink;
-int f(int x) {
-  if (x) {
-#define A sink = 1; sink = 2; sink = 3; sink = 4;
-#define B A A A A A A A A A A
-#define C B B B B B B B B B B
-#define D C C C C C C C C C C
-    D D D
-  }
-  return x;
-}
-EOF
-$ build/llvm/bin/clang --target=cpu0el-none-none-elf -O1 -c big.c -o big.o
-$ build/llvm/bin/llvm-objdump -d big.o | head -12
-00000000 <f>:
-       0: 08 00 40 38  	bne	$a0, $zero, 8 <f+0xc>
-       4: 00 00 00 00  	nop
-       8: 98 bb 00 36  	jmp	48024 <f+0xbba4>
-       c: 00 00 20 0f  	lui	$v0, 0
-       ...
+$ L=swift-project/llvm-project/llvm
+$ build/llvm/bin/llvm-lit $L/test/CodeGen/Cpu0/branch.ll $L/test/CodeGen/Cpu0/delay-slot.ll \
+    $L/test/CodeGen/Cpu0/branch-relax.ll
+Total Discovered Tests: 3
+  Passed: 3 (100.00%)
 ```
 
-本来は `beq $a0, $zero, <関数の末尾>` の 1 命令（と遅延スロットの `nop`）で済むところですが、分岐先が 48KB 先で届かないため、「条件を反転した `bne` で `jmp` を飛び越える」形に書き換えられています。`bne` には遅延スロットの `nop` が付き、`jmp` には付いていないことにも注目してください。`-mllvm -debug-only=branch-relaxation` を付けると、パスの動作ログが出ます。
+分岐の付け替えや遅延スロットの間違いは、コンパイルは通るのに実行結果がおかしい、という形でも現れます。最後に `scripts/run-tests.sh`（[02 章](02-build.md)）で、C と Swift のテストプログラムをシミュレータで実行して確かめます。
 
 ## 手で書くときのヒント
 

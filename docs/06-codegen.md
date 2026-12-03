@@ -220,6 +220,16 @@ static std::string computeDataLayout(const Triple &TT) {
 
 データレイアウト文字列は、型のサイズとアラインメントを LLVM に伝えます。**clang 側（`clang/lib/Basic/Targets/Cpu0.h`）と完全に同じ文字列でなければなりません**。食い違うと「clang が出力した IR のレイアウトが、バックエンドの想定と違う」というアサーションで止まります。
 
+**確認**: バックエンド側と clang 側の文字列をそれぞれ表示して、一致していることを確かめます。`llc` は、データレイアウトの指定が無い IR にはバックエンドのものを補うので、`-stop-after` で出力した IR に現れます（`t.ll` は `target datalayout` の行を持たない IR なら何でも構いません）。
+
+```console
+$ scripts/build-llvm.sh llc clang
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -stop-after=finalize-isel t.ll -o - | grep datalayout
+  target datalayout = "e-m:e-p:32:32-i8:8:32-i16:16:32-i64:64-n32-S64"
+$ echo 'int x;' | build/llvm/bin/clang --target=cpu0el-none-none-elf -S -emit-llvm -x c - -o - | grep datalayout
+target datalayout = "e-m:e-p:32:32-i8:8:32-i16:16:32-i64:64-n32-S64"
+```
+
 ### パスの追加
 
 ```cpp
@@ -247,6 +257,43 @@ void Cpu0PassConfig::addPreEmitPass() {
 命令選択パスには、必ず最適化レベル（`getOptLevel()`）を渡します。渡し忘れると既定値（最適化あり）で動いてしまい、`-O0` のときに後段のパスと食い違って落ちることがあります（実際に Swift の `-Onone` ビルドで踏みました。[11 章](11-swift.md)参照）。
 
 `createLowerAtomicPass()` は、`atomicrmw` や `cmpxchg` といったアトミック操作を普通の `load`／`store` に置き換える LLVM の既製パスです。Cpu0 はシングルコアで割り込みも無い想定なので、これで問題ありません。Swift の参照カウントがアトミック操作を使うため、これが無いと Swift のコードはコンパイルできません。
+
+**確認**: `-debug-pass=Structure` は、実行されるパスを順番どおりに一覧表示します。足したパスが入っていること、`Cpu0 Delay Slot Filler` が `Branch relaxation pass` より後（出力の直前）にあることを見ます。
+
+```console
+$ scripts/build-llvm.sh llc
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -debug-pass=Structure t.ll -o /dev/null 2>&1 \
+    | grep -E '^ +(Lower atomic|Cpu0|Branch relaxation)'
+      Lower atomic intrinsics to non-atomic form
+      Cpu0 DAG->DAG Pattern Instruction Selection
+      Branch relaxation pass
+      Cpu0 Delay Slot Filler
+      Cpu0 Assembly Printer
+```
+
+`createLowerAtomicPass()` が効いているかは、アトミック操作を含む IR をコンパイルすると分かります。普通の `ld`／`st` になっていれば成功です。
+
+```console
+$ cat t.ll
+define i32 @f(ptr %p) {
+  %old = atomicrmw add ptr %p, i32 1 seq_cst
+  ret i32 %old
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf t.ll -o -
+	ld	$v0, 0($a0)
+	addiu	$v1, $v0, 1
+	st	$v1, 0($a0)
+	ret	$lr
+	nop
+```
+
+（出力は命令の行だけを抜粋しています。以降も同様です。）
+
+最適化レベルの渡し忘れは、`optnone` の関数と通常の関数が混ざったモジュールを `-O0` でコンパイルしたときにだけ現れます。この条件を再現する回帰テスト `optnone.ll` を用意してあるので、それを流します。
+
+```console
+$ build/llvm/bin/llvm-lit -v swift-project/llvm-project/llvm/test/CodeGen/Cpu0/optnone.ll
+```
 
 ## Subtarget: 部品の持ち主
 
@@ -282,6 +329,41 @@ computeRegisterProperties(STI.getRegisterInfo());
 - `float`, `double` → 載せられるレジスタが無いので、演算は全てライブラリ関数の呼び出しにする（`__adddf3` など。値自体は `i32`／`i32`×2 として運ぶ）
 
 Cpu0 に浮動小数点命令が無くても `double` を使う C のコードがコンパイルできるのは、このためです。ライブラリ関数の実体は compiler-rt が提供します（[10 章](10-runtime-simulator.md)）。
+
+**確認**: `i64` の加算と `float` の加算をコンパイルします。前者が 32 ビットの `addu` 2 つと繰り上がりの計算（`sltu` + `addu`）に、後者がライブラリ関数の呼び出しになっていれば、型の扱いは意図どおりです。
+
+```console
+$ scripts/build-llvm.sh llc
+$ cat t.ll
+define i64 @add64(i64 %a, i64 %b) {
+  %r = add i64 %a, %b
+  ret i64 %r
+}
+
+define float @addf(float %a, float %b) {
+  %r = fadd float %a, %b
+  ret float %r
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf t.ll -o -
+add64:                                  # @add64
+	ld	$v0, 4($sp)
+	addu	$v1, $a1, $v0
+	ld	$v0, 0($sp)
+	addu	$v0, $a0, $v0
+	sltu	$a0, $v0, $a0
+	addu	$v1, $v1, $a0
+	ret	$lr
+	nop
+addf:                                   # @addf
+	addiu	$sp, $sp, -8
+	st	$lr, 4($sp)
+	jsub	__addsf3
+	nop
+	ld	$lr, 4($sp)
+	addiu	$sp, $sp, 8
+	ret	$lr
+	nop
+```
 
 ### 演算ごとの扱い
 
@@ -321,6 +403,36 @@ LLVM ERROR: Cannot select: t5: i32 = cttz t2
 
 `Expand` で済ませられるものが多いことが分かると思います。最初は最低限の命令のパターンだけを書き、足りないものを `Expand` にしていけば、少ない記述で広い範囲の IR をコンパイルできます。
 
+**確認**: 指定を足したり変えたりした演算を含む IR をコンパイルし、`Cannot select` にならずに命令が出ることを確かめます。指定がどう効いたかは `-debug-only=legalizedag` で見られます。`Expand` なら次のように表示されます。
+
+```console
+$ scripts/build-llvm.sh llc
+$ cat t.ll
+declare i32 @llvm.cttz.i32(i32, i1)
+
+define i32 @f(i32 %a) {
+  %r = call i32 @llvm.cttz.i32(i32 %a, i1 true)
+  ret i32 %r
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -debug-only=legalizedag t.ll -o /dev/null 2>&1 \
+    | grep -A2 'Legalizing: .*cttz'
+Legalizing: t3: i32 = cttz_zero_undef t2
+Trying to expand node
+Successfully expanded node
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf t.ll -o -
+	addiu	$v0, $zero, -1
+	xor	$v0, $a0, $v0
+	addiu	$v1, $a0, -1
+	and	$v0, $v0, $v1
+	clz	$v0, $v0
+	addiu	$v1, $zero, 32
+	subu	$v0, $v1, $v0
+	ret	$lr
+	nop
+```
+
+`cttz` が、論理演算と `clz`（これは命令がある）の組み合わせに置き換わっています。
+
 ### カスタム変換の例: シンボルのアドレス
 
 ```cpp
@@ -352,6 +464,34 @@ MCInst             LUi  %hi(g)                    (MCSpecifierExpr, S_ABS_HI)
 機械語 + Fixup     0f 40 00 00 + fixup_Cpu0_HI16
         ↓ Cpu0ELFObjectWriter
 再配置             R_CPU0_HI16 g
+```
+
+**確認**: グローバル変数のアドレスを返す関数で、上の流れを 1 段ずつ確かめます。命令選択の直後にフラグ付きの `LUi`／`ORi` があること、アセンブリで `%hi`／`%lo` になること、Fixup と再配置の種類が合っていることを見ます。
+
+```console
+$ scripts/build-llvm.sh llc llvm-readelf
+$ cat t.ll
+@g = global i32 5
+
+define ptr @f() {
+  ret ptr @g
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -stop-after=finalize-isel t.ll -o -
+    %0:cpuregs = LUi target-flags(cpu0-abs-hi) @g
+    %1:cpuregs = ORi killed %0, target-flags(cpu0-abs-lo) @g
+    $v0 = COPY %1
+    RetLR implicit $v0
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -show-mc-encoding t.ll -o - | grep -B1 fixup
+	lui	$v0, %hi(g)                     # encoding: [A,A,0x20,0x0f]
+                                        #   fixup A - offset: 0, value: %hi(g), kind: fixup_Cpu0_HI16
+	ori	$v0, $v0, %lo(g)                # encoding: [A,A,0x22,0x0d]
+                                        #   fixup A - offset: 0, value: %lo(g), kind: fixup_Cpu0_LO16
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -filetype=obj t.ll -o - | build/llvm/bin/llvm-readelf -r -
+
+Relocation section '.rela.text' at offset 0x88 contains 2 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name + Addend
+00000000  00000305 R_CPU0_HI16            00000000   g + 0
+00000004  00000306 R_CPU0_LO16            00000000   g + 0
 ```
 
 ## 命令選択: `Cpu0ISelDAGToDAG.cpp`
@@ -418,6 +558,68 @@ void Cpu0DAGToDAGISel::Select(SDNode *N) {
 }
 ```
 
+**確認**: `SelectAddr()` と `Select()` は、命令選択の直後の `LD`／`ST`／`ADDiu` のオペランドを見れば、どの分岐を通ったかが分かります。まず `SelectAddr()` の 3 つの場合です。
+
+```console
+$ scripts/build-llvm.sh llc
+$ cat t.ll
+define i32 @near(ptr %p) {
+  %q = getelementptr i32, ptr %p, i32 3
+  %v = load i32, ptr %q
+  ret i32 %v
+}
+
+define i32 @far(ptr %p) {
+  %q = getelementptr i32, ptr %p, i32 10000
+  %v = load i32, ptr %q
+  ret i32 %v
+}
+
+define i32 @local() {
+  %x = alloca i32
+  store volatile i32 7, ptr %x
+  %v = load volatile i32, ptr %x
+  ret i32 %v
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -stop-after=finalize-isel t.ll -o - | grep -E ' (LD|ST) '
+    %1:cpuregs = LD %0, 12 :: (load (s32) from %ir.q)
+    %3:cpuregs = LD killed %2, 0 :: (load (s32) from %ir.q)
+    ST killed %0, %stack.0.x, 0 :: (volatile store (s32) into %ir.x)
+    %1:cpuregs = LD %stack.0.x, 0 :: (volatile dereferenceable load (s32) from %ir.x)
+```
+
+`near` ではオフセット 12 が畳み込まれ、`far`（オフセット 40000 は 16 ビットに収まらない）ではアドレスを計算したレジスタ + 0 になり、`local` ではフレームインデックス（`%stack.0.x`）がベースになっています。
+
+`Select()` の 2 つの場合も同じ方法で確かめます。定数 0 のストアは定数を作る命令を出さずに `$zero` を使い、ローカル変数のアドレスは `ADDiu <フレームインデックス>, 0` になります。
+
+```console
+$ cat t.ll
+declare void @use(ptr)
+
+define void @zero(ptr %p) {
+  store i32 0, ptr %p
+  ret void
+}
+
+define void @fi() {
+  %x = alloca i32
+  call void @use(ptr %x)
+  ret void
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -stop-after=finalize-isel t.ll -o - | grep -E 'COPY \$zero|ST |ADDiu'
+    %1:cpuregs = COPY $zero
+    ST %1, %0, 0 :: (store (s32) into %ir.p)
+    %0:cpuregs = ADDiu %stack.0.x, 0
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf t.ll -o - | grep -wE 'st|addiu'
+	st	$zero, 0($a0)
+	addiu	$sp, $sp, -8
+	st	$lr, 4($sp)
+	addiu	$a0, $sp, 0
+	addiu	$sp, $sp, 8
+```
+
+`addiu $a0, $sp, 0` が、フレームインデックスが `sp + オフセット` に置き換わった後の姿です。
+
 ## 出力: `Cpu0AsmPrinter.cpp` と `Cpu0MCInstLower.cpp`
 
 最終段階では、`MachineInstr` を `MCInst` に変換して MC 層に渡します。
@@ -455,11 +657,53 @@ void Cpu0AsmPrinter::emitInstruction(const MachineInstr *MI) {
 
 関数の先頭ラベルやグローバル変数のデータ、セクションの切り替えなどは、基底クラスの `AsmPrinter` が全て出力してくれます。
 
-## 確認
-
-回帰テストは `llvm/test/CodeGen/Cpu0/` にあります。`FileCheck` を使って「この IR からはこの命令が出る」ことを検査します。
+**確認**: シンボルの参照と関数呼び出しを含む関数を、アセンブリとオブジェクトの両方で出力し、命令の並びが同じであることを確かめます。遅延スロットを持つ `jsub` と `ret` の直後に `nop` が出ていれば、束の中身も出力できています。
 
 ```console
+$ scripts/build-llvm.sh llc llvm-objdump
+$ cat t.ll
+@g = global i32 5
+declare i32 @h(i32)
+
+define i32 @f(i32 %a) {
+  %x = load i32, ptr @g
+  %r = call i32 @h(i32 %x)
+  ret i32 %r
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf t.ll -o -
+	addiu	$sp, $sp, -8
+	st	$lr, 4($sp)
+	lui	$v0, %hi(g)
+	ori	$v0, $v0, %lo(g)
+	ld	$a0, 0($v0)
+	jsub	h
+	nop
+	ld	$lr, 4($sp)
+	addiu	$sp, $sp, 8
+	ret	$lr
+	nop
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -filetype=obj t.ll -o - | build/llvm/bin/llvm-objdump -d -
+       0: f8 ff dd 09  	addiu	$sp, $sp, -8
+       4: 04 00 ed 02  	st	$lr, 4($sp)
+       8: 00 00 20 0f  	lui	$v0, 0
+       c: 00 00 22 0d  	ori	$v0, $v0, 0
+      10: 00 00 42 01  	ld	$a0, 0($v0)
+      14: 00 00 00 3b  	jsub	0 <f+0x18>
+      18: 00 00 00 00  	nop
+      1c: 04 00 ed 01  	ld	$lr, 4($sp)
+      20: 08 00 dd 09  	addiu	$sp, $sp, 8
+      24: 00 00 e0 3c  	ret	$lr
+      28: 00 00 00 00  	nop
+```
+
+オブジェクトの側でシンボルの欄が 0 なのは、リンク時に再配置で埋められるためです（`llvm-objdump -dr` で再配置も表示できます）。
+
+## まとめて確認する
+
+個々の節の確認が済んだら、最後に回帰テストを通します。テストは `llvm/test/CodeGen/Cpu0/` にあり、`FileCheck` を使って「この IR からはこの命令が出る」ことを検査します。
+
+```console
+$ scripts/build-llvm.sh llc FileCheck
 $ build/llvm/bin/llvm-lit -v swift-project/llvm-project/llvm/test/CodeGen/Cpu0
 ```
 

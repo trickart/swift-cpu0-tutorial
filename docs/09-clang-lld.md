@@ -79,6 +79,60 @@ CallingConvCheckResult checkCallingConvention(CallingConv CC) const override {
     return std::make_unique<Cpu0TargetInfo>(Triple, Opts);
 ```
 
+**確認**: 登録まで済ませて clang をビルドすると、`TargetInfo` の内容を確かめられます。登録されていないトリプルは `unknown target triple` というエラーになるので、まず空の入力が何も言われずに通ることを見ます（`el` の付かない `cpu0` は clang が知らない名前なので、エラーになる例として比較に使えます）。
+
+```console
+$ scripts/build-llvm.sh clang
+$ build/llvm/bin/clang --target=cpu0el-none-none-elf -x c -fsyntax-only /dev/null
+$ build/llvm/bin/clang --target=cpu0-none-none-elf -x c -fsyntax-only /dev/null
+error: unknown target triple 'cpu0-none-none-elf'
+```
+
+定義済みマクロと型のサイズは、マクロの一覧で確かめます。`getTargetDefines()` で定義した 3 つと、`SizeType` に設定した型が出ていれば正しく伝わっています。
+
+```console
+$ build/llvm/bin/clang --target=cpu0el-none-none-elf -dM -E - < /dev/null \
+    | grep -E 'cpu0|CPU0|__SIZE_TYPE__|__SIZEOF_(LONG|LONG_LONG|POINTER)__ '
+#define __CPU0EL__ 1
+#define __CPU0__ 1
+#define __SIZEOF_LONG_LONG__ 8
+#define __SIZEOF_LONG__ 4
+#define __SIZEOF_POINTER__ 4
+#define __SIZE_TYPE__ unsigned int
+#define __cpu0__ 1
+```
+
+データレイアウトは、clang が出力する IR の先頭に書かれます。LLVM 側と一致しているかは、オブジェクトファイルまでコンパイルしてみれば分かります（食い違っていると、章末のヒントにあるエラーになります）。何も表示されなければ一致しています。
+
+```console
+$ echo 'int x;' | build/llvm/bin/clang --target=cpu0el-none-none-elf -x c - -S -emit-llvm -o - \
+    | grep 'target datalayout'
+target datalayout = "e-m:e-p:32:32-i8:8:32-i16:16:32-i64:64-n32-S64"
+$ echo 'int x;' | build/llvm/bin/clang --target=cpu0el-none-none-elf -x c - -c -o /dev/null
+```
+
+`checkCallingConvention()` は、C から `swiftcall` 属性を使って確かめられます。IR に `swiftcc` が付いていれば、`CC_Swift` が受け付けられています。
+
+```console
+$ cat t.c
+__attribute__((swiftcall)) int f(int a);
+int g(int a) { return f(a); }
+$ build/llvm/bin/clang --target=cpu0el-none-none-elf -O2 -S -emit-llvm t.c -o - | grep swiftcc
+  %call = tail call swiftcc i32 @f(i32 noundef %a) #2
+declare dso_local swiftcc i32 @f(i32 noundef) local_unnamed_addr #1
+```
+
+`CCCR_Warning` を返した呼出規約は、次のように警告が出て無視されます。
+
+```console
+$ echo '__attribute__((stdcall)) int f(int a);' \
+    | build/llvm/bin/clang --target=cpu0el-none-none-elf -x c - -fsyntax-only
+<stdin>:1:16: warning: 'stdcall' calling convention is not supported for this target [-Wignored-attributes]
+    1 | __attribute__((stdcall)) int f(int a);
+      |                ^
+1 warning generated.
+```
+
 ### ABIInfo: `clang/lib/CodeGen/Targets/Cpu0.cpp`
 
 ```cpp
@@ -122,9 +176,47 @@ Cpu0 は特別な規則を持たないので、既定の実装 `DefaultABIInfo` 
     return createCpu0TargetCodeGenInfo(CGM);
 ```
 
+**確認**: C の ABI は、構造体を受け渡しする関数の宣言を IR にして、上の表と見比べます。構造体の戻り値が `sret`、構造体の引数が `byval`、`char` が `signext` 付きの `i8`、`long long` が `i64` になっています。
+
+```console
+$ scripts/build-llvm.sh clang
+$ cat t.c
+struct P { int x, y, z; };
+struct P f(struct P p, char c, long long l);
+struct P g(struct P p) { return f(p, 1, 2); }
+$ build/llvm/bin/clang --target=cpu0el-none-none-elf -S -emit-llvm t.c -o - | grep declare
+declare dso_local void @f(ptr dead_on_unwind writable sret(%struct.P) align 4, ptr noundef byval(%struct.P) align 4, i8 noundef signext, i64 noundef) #1
+```
+
+`SwiftABIInfo` も、C の `swiftcall` 属性で確かめられます。4 ワードの構造体は直接（`{ i32, i32, i32, i32 }`）返され、5 ワードになると `sret` になること、エラーの引数に `swifterror` 属性が付くことを見ます。
+
+```console
+$ cat t.c
+struct Q { int a, b, c, d; };
+struct R { int a, b, c, d, e; };
+__attribute__((swiftcall)) struct Q q(void);
+__attribute__((swiftcall)) struct R r(void);
+__attribute__((swiftcall)) int e(__attribute__((swift_context)) void *self,
+                                 __attribute__((swift_error_result)) void **err);
+void use(void) { void *err = 0; q(); r(); e(0, &err); }
+$ build/llvm/bin/clang --target=cpu0el-none-none-elf -S -emit-llvm t.c -o - | grep declare
+declare dso_local swiftcc { i32, i32, i32, i32 } @q() #1
+declare dso_local swiftcc void @r(ptr dead_on_unwind writable sret(%struct.R) align 4) #1
+declare dso_local swiftcc i32 @e(ptr noundef swiftself, ptr noundef swifterror) #1
+```
+
 ### ドライバ: フレームポインタの既定値
 
 `clang/lib/Driver/ToolChains/CommonArgs.cpp` の `useFramePointerForTargetByDefault()` に Cpu0 を足して、既定でフレームポインタを使わないようにしています。レジスタが少ない Cpu0 では、`fp` を汎用レジスタとして使えるほうが有利だからです。
+
+**確認**: `-###` を付けると、ドライバがコンパイラ本体（`clang -cc1`）に渡すオプションを表示できます。`-mframe-pointer=none` になっていれば、既定でフレームポインタを使いません。
+
+```console
+$ scripts/build-llvm.sh clang
+$ build/llvm/bin/clang --target=cpu0el-none-none-elf -c examples/c/hello.c '-###' 2>&1 \
+    | grep -o -e '-mframe-pointer=[a-z-]*'
+-mframe-pointer=none
+```
 
 なお、clang のドライバにはリンクの対応（Cpu0 用の ToolChain）を入れていません。`clang -c` でオブジェクトファイルまで作り、リンクは `ld.lld` を直接呼びます（`scripts/cpu0-cc` がこれを行います）。
 
@@ -202,25 +294,96 @@ void Cpu0::relocate(uint8_t *loc, const Relocation &rel, uint64_t val) const {
 
 lld は、入力されたオブジェクトファイルの `e_machine` を見てターゲットを決めるので、`-m` オプションは普段は不要です。
 
-## 確認
+**確認**: 6 種類の再配置を全て含む小さなアセンブリを用意し、配置するアドレスを指定してリンクすると、`relocate()` が書き込んだ値を手計算と突き合わせられます。ランタイムもリンカスクリプトも要りません。
+
+```console
+$ scripts/build-llvm.sh lld llvm-mc llvm-objdump llvm-readelf
+$ cat t.s
+        .text
+        .globl  _start
+_start: lui     $v0, %hi(tbl)
+        ori     $v0, $v0, %lo(tbl)
+        beq     $v0, $zero, far
+        nop
+        jsub    far
+        nop
+
+        .section .far, "ax", @progbits
+        .globl  far
+far:    ret     $lr
+        nop
+
+        .data
+        .globl  tbl
+tbl:    .long   far
+        .long   far - .
+$ build/llvm/bin/llvm-mc -triple=cpu0el -filetype=obj t.s -o t.o
+$ build/llvm/bin/llvm-readelf -r t.o
+
+Relocation section '.rela.text' at offset 0x9c contains 4 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name + Addend
+00000000  00000205 R_CPU0_HI16            00000000   tbl + 0
+00000004  00000206 R_CPU0_LO16            00000000   tbl + 0
+00000008  0000030a R_CPU0_PC16            00000000   far + 0
+00000010  0000030d R_CPU0_PC24            00000000   far + 0
+
+Relocation section '.rela.data' at offset 0xcc contains 2 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name + Addend
+00000000  00000302 R_CPU0_32              00000000   far + 0
+00000004  000003f8 R_CPU0_PC32            00000000   far + 0
+```
+
+`.text` を 0 番地、`far` を `0x100`、`tbl` を `0x12340` に置いてリンクします。エラーなくリンクできれば、`Target.cpp` への登録と `getRelExpr()` は通っています。
+
+```console
+$ build/llvm/bin/ld.lld --image-base=0 -Ttext=0 --section-start=.far=0x100 -Tdata=0x12340 \
+    t.o -o t.elf
+$ build/llvm/bin/llvm-objdump -d -j .text t.elf
+       0: 01 00 20 0f  	lui	$v0, 1
+       4: 40 23 22 0d  	ori	$v0, $v0, 9024
+       8: f4 00 20 37  	beq	$v0, $zero, 244 <far>
+       c: 00 00 00 00  	nop
+      10: ec 00 00 3b  	jsub	236 <far>
+      14: 00 00 00 00  	nop
+$ build/llvm/bin/llvm-objdump -s -j .data t.elf
+ 12340 00010000 bcddfeff                    ........
+```
+
+（出力は関係する行だけを抜粋しています。）
+
+| 再配置 | 期待する値 | 結果 |
+|---|---|---|
+| `R_CPU0_HI16` | `0x12340` の上位 16 ビット = 1 | `lui $v0, 1` |
+| `R_CPU0_LO16` | `0x12340` の下位 16 ビット = `0x2340`（9024） | `ori $v0, $v0, 9024` |
+| `R_CPU0_PC16` | `0x100 - (0x8 + 4)` = 244 | `beq ..., 244` |
+| `R_CPU0_PC24` | `0x100 - (0x10 + 4)` = 236 | `jsub 236` |
+| `R_CPU0_32` | `0x00000100` | `00010000`（リトルエンディアン） |
+| `R_CPU0_PC32` | `0x100 - 0x12344` = `0xfffeddbc` | `bcddfeff` |
+
+`checkInt()` は、`far` を `beq` の届かない場所に置くと確かめられます。
+
+```console
+$ build/llvm/bin/ld.lld --image-base=0 -Ttext=0 --section-start=.far=0x10000 -Tdata=0x12340 \
+    t.o -o t.elf
+ld.lld: error: t.o:(.text+0x8): relocation R_CPU0_PC16 out of range: 65524 is not in [-32768, 32767]; references 'far'
+>>> defined in t.o
+```
+
+`Driver.cpp` への登録は、`-m elf32lcpu0` を付けても同じようにリンクできることで確かめます（登録されていない名前は `unknown emulation` というエラーになります）。
+
+```console
+$ build/llvm/bin/ld.lld -m elf32lcpu0 --image-base=0 -Ttext=0 --section-start=.far=0x100 \
+    -Tdata=0x12340 t.o -o t.elf
+```
+
+## まとめて確認する
+
+個々の節の確認が済んだら、C のプログラムをコンパイルしてリンクするところまでを通します。
 
 ```console
 # C → オブジェクトファイル
 $ build/llvm/bin/clang --target=cpu0el-none-none-elf -ffreestanding -O2 \
     -isystem runtime/include -c examples/c/hello.c -o hello.o
-
-# 定義済みマクロの確認
-$ build/llvm/bin/clang --target=cpu0el-none-none-elf -dM -E - < /dev/null | grep -i cpu0
-#define __CPU0EL__ 1
-#define __CPU0__ 1
-#define __cpu0__ 1
-
-# 型のサイズの確認
-$ echo 'int a[sizeof(long)]; int b[sizeof(long long)]; int c[sizeof(void*)];' | \
-    build/llvm/bin/clang --target=cpu0el-none-none-elf -x c - -S -emit-llvm -o - | grep '^@'
-@a = dso_local global [4 x i32] zeroinitializer, align 4
-@b = dso_local global [8 x i32] zeroinitializer, align 4
-@c = dso_local global [4 x i32] zeroinitializer, align 4
 
 # リンク (再配置が解決される)
 $ build/llvm/bin/ld.lld -T runtime/cpu0.ld -o hello.elf \

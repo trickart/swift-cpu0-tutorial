@@ -52,6 +52,21 @@ enum ArchType {
 | `getBigEndianArchVariant()` | ビッグエンディアン版は無いので `UnknownArch` |
 | `isLittleEndian()` | `true` |
 
+**確認**: `Triple.cpp` を含むライブラリだけを先にビルドして、`switch` の警告が残っていないかを見ます。
+
+```console
+$ scripts/build-llvm.sh LLVMTargetParser
+```
+
+トリプルの文字列が正しく解釈されるかは、clang までビルドした後なら `-print-target-triple` で分かります。先頭がアーキテクチャとして認識されると、省略したベンダが `unknown` で補われ、`none` が OS の位置に来ます。認識されない名前（ここでは `cpu0`）では、そうなりません。
+
+```console
+$ build/llvm/bin/clang --target=cpu0el-none-elf -print-target-triple
+cpu0el-unknown-none-elf
+$ build/llvm/bin/clang --target=cpu0-none-elf -print-target-triple
+cpu0-none-unknown-elf
+```
+
 ## 2. ELF
 
 オブジェクトファイルや実行ファイルは ELF 形式です。ELF のヘッダには「どの CPU 用か」を表す番号（`e_machine`）があり、再配置の種類も CPU ごとに定義されます。
@@ -94,6 +109,59 @@ ELF_RELOC(R_CPU0_PC32,       248)
 | `llvm/include/llvm/Object/ELFObjectFile.h` | `EM_CPU0` → `Triple::cpu0el`、形式名 `elf32-littlecpu0`。`llvm-objdump` がファイルを読んでターゲットを決めるのに使う |
 | `llvm/lib/Object/RelocationResolver.cpp` | DWARF（デバッグ情報）を読むツールが再配置を解決する方法 |
 
+**確認**: ELF 関連の変更は、バックエンド本体が無くても確かめられます。`yaml2obj`・`obj2yaml`・`llvm-readobj`（`llvm-readelf`）はターゲットのライブラリをリンクしないからです。YAML から Cpu0 のオブジェクトファイルを作り、それを読み直します。
+
+```console
+$ scripts/build-llvm.sh yaml2obj obj2yaml llvm-readelf
+$ cat t.yaml
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS32
+  Data:    ELFDATA2LSB
+  Type:    ET_REL
+  Machine: EM_CPU0
+Sections:
+  - Name:    .text
+    Type:    SHT_PROGBITS
+    Content: '0000400F'
+  - Name:    .rela.text
+    Type:    SHT_RELA
+    Info:    .text
+    Relocations:
+      - Offset: 0
+        Symbol: msg
+        Type:   R_CPU0_HI16
+Symbols:
+  - Name:    msg
+    Binding: STB_GLOBAL
+$ build/llvm/bin/yaml2obj t.yaml -o t.o
+$ build/llvm/bin/llvm-readobj -h t.o | head -5
+
+File: t.o
+Format: elf32-littlecpu0
+Arch: cpu0el
+AddressSize: 32bit
+$ build/llvm/bin/llvm-readelf -r t.o
+
+Relocation section '.rela.text' at offset 0x38 contains 1 entries:
+ Offset     Info    Type                Sym. Value  Symbol's Name + Addend
+00000000  00000105 R_CPU0_HI16            00000000   msg + 0
+$ build/llvm/bin/obj2yaml t.o | grep -E 'Machine|R_CPU0'
+  Machine:         EM_CPU0
+        Type:            R_CPU0_HI16
+```
+
+それぞれの出力が、どの変更に対応するかは次のとおりです。
+
+| 見るところ | 対応する変更 |
+|---|---|
+| `yaml2obj` が `EM_CPU0` と `R_CPU0_HI16` を受け付ける | `ELFYAML.cpp` |
+| `Format: elf32-littlecpu0` と `Arch: cpu0el` | `ELFObjectFile.h`（と `Triple.cpp` の名前） |
+| `llvm-readelf -r` の `R_CPU0_HI16` | `ELF.cpp`（`getELFRelocationTypeName()`） |
+| `obj2yaml` の `EM_CPU0` と `R_CPU0_HI16` | `ELFYAML.cpp` |
+
+`yaml2obj` は知らない名前を数値として読もうとするので、名前が登録されていないと `invalid hex16 number`（`Machine`）や `invalid hex32 number`（再配置の `Type`）というエラーになります。`Cpu0.def` に無い番号の再配置は、`llvm-readelf -r` で `Unknown` と表示されます。
+
 ## 3. ビルド対象に加える
 
 ### `llvm/CMakeLists.txt`
@@ -119,6 +187,21 @@ LLVMInitializeCpu0Disassembler()    ← Disassembler/
 ```
 
 `AsmParser` と `Disassembler` は、それぞれのサブディレクトリが存在するときだけ呼ばれます。関数名を間違えるとリンクエラーになります。
+
+**確認**: cmake が生成するターゲットの一覧に `Cpu0` が入ったことを確かめます。`scripts/build-llvm.sh` は `-DLLVM_EXPERIMENTAL_TARGETS_TO_BUILD=Cpu0` を付けて cmake を実行します。上の初期化関数を呼ぶコードは、この `.def` ファイルから作られます。
+
+```console
+$ scripts/build-llvm.sh llvm-config
+$ build/llvm/bin/llvm-config --targets-built
+AArch64 Cpu0
+$ grep Cpu0 build/llvm/include/llvm/Config/{AsmParsers,AsmPrinters,Disassemblers,Targets}.def
+build/llvm/include/llvm/Config/AsmParsers.def:LLVM_ASM_PARSER(Cpu0)
+build/llvm/include/llvm/Config/AsmPrinters.def:LLVM_ASM_PRINTER(Cpu0)
+build/llvm/include/llvm/Config/Disassemblers.def:LLVM_DISASSEMBLER(Cpu0)
+build/llvm/include/llvm/Config/Targets.def:LLVM_TARGET(Cpu0)
+```
+
+（`AArch64` はホスト用のターゲットです。）
 
 ## 4. バックエンドの入口: TargetInfo
 
@@ -148,12 +231,26 @@ extern "C" void LLVMInitializeCpu0TargetInfo() {
                                                        ...
 ```
 
-## 確認
+**確認**: 登録されたターゲットの一覧に、`RegisterTarget` に渡した名前と説明が出ることを確かめます。
 
 ```console
+$ scripts/build-llvm.sh llc
 $ build/llvm/bin/llc --version | grep cpu0
     cpu0el     - Cpu0 (32-bit little endian)
+```
 
+トリプルからターゲットが見つからないときは、次のエラーになります（ここでは、登録していない `cpu0` を指定しています）。`cpu0el` を指定してこのエラーが出るなら、`RegisterTarget<Triple::cpu0el>` の列挙値か、`Triple.cpp` の `parseArch()` を疑います。
+
+```console
+$ build/llvm/bin/llc -mtriple=cpu0-none-none-elf /dev/null
+build/llvm/bin/llc: error: unable to get target for 'cpu0-none-none-elf', see --version and --triple.
+```
+
+## まとめて確認する
+
+バックエンド全体が揃った後は、実際にリンクした実行ファイル（[02 章](02-build.md)の `build/hello.elf`）のヘッダでも確かめられます。
+
+```console
 $ build/llvm/bin/llvm-readelf -h build/hello.elf | grep -E 'Data|Machine'
   Data:                              2's complement, little endian
   Machine:                           3e7

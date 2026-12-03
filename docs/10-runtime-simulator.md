@@ -65,6 +65,31 @@ _start:
 
 このファイルは、[05 章](05-mc-layer.md)で作ったアセンブラ（`Cpu0AsmParser`）でアセンブルされます。つまり、**自分で書いたアセンブラの最初の実用的な利用者**です。
 
+**確認**: アセンブルした結果を逆アセンブルして、書いたとおりの命令になっているかを見ます。`_start` が `.text.start` セクションの先頭にあること、ベクタテーブルの `jmp` が 4 つ並んでいること、リンカスクリプトのシンボルと `main`／`exit` への参照が再配置として残っていることが分かります。
+
+```console
+$ scripts/build-runtime.sh
+$ build/llvm/bin/llvm-objdump -d -r build/runtime/crt0.o
+Disassembly of section .text.start:
+
+00000000 <_start>:
+       0: 0c 00 00 36  	jmp	12 <_start+0x10>
+       4: 50 00 00 36  	jmp	80 <_start+0x58>
+       8: 4c 00 00 36  	jmp	76 <_start+0x58>
+       c: 48 00 00 36  	jmp	72 <_start+0x58>
+      10: 00 00 d0 0f  	lui	$sp, 0
+			00000010:  R_CPU0_HI16	__stack_top
+      14: 00 00 dd 0d  	ori	$sp, $sp, 0
+			00000014:  R_CPU0_LO16	__stack_top
+...
+      44: 00 00 00 3b  	jsub	0 <_start+0x48>
+			00000044:  R_CPU0_PC24	main
+      48: 00 00 00 00  	nop
+...
+```
+
+（出力は `_start` の一部だけを抜粋しています。）実際に動かしての確認は、リンカスクリプトと `exit()` が揃ってから行います（[プログラムの終了](#プログラムの終了)の確認）。
+
 ### プログラムの終了
 
 Cpu0 には停止命令がありません。Verilog 実装は「負のアドレスへ分岐したらシミュレーション終了」と決めているので、-1 番地へ `ret` します。
@@ -78,6 +103,27 @@ __cpu0_halt:
 ```
 
 `exit()`（`runtime/libc.c`）はこれを呼びます。
+
+**確認**: リンカスクリプトと libc まで揃ったら、`main` の戻り値がシミュレータの終了コードになることを確かめます。`sp` の設定、`main` の呼び出し、`exit`、`__cpu0_halt` のどれが欠けても、この結果にはなりません。
+
+```console
+$ cat t.c
+int main(void) { return 3; }
+$ scripts/cpu0-cc -o build/t.elf t.c
+$ sim/.build/release/cpu0sim build/t.elf; echo $?
+3
+```
+
+`.bss` のクリアは、初期値を書かなかったグローバル変数を読んで確かめます。クリアしていれば 0 になります（クリアの処理を飛ばした `crt0.S` で試すと、`0xff` が読めて終了コードは 255 になりました）。
+
+```console
+$ cat t.c
+int g[2];
+int main(void) { return g[1] & 0xff; }
+$ scripts/cpu0-cc -o build/t.elf t.c
+$ sim/.build/release/cpu0sim build/t.elf; echo $?
+0
+```
 
 ## リンカスクリプト: `runtime/cpu0.ld`
 
@@ -120,6 +166,28 @@ SECTIONS
 - `__bss_start` や `__stack_top` のように、スクリプトの中で定義したシンボルは、C やアセンブリから参照できます。
 - メモリは 16MB（`cpu0.v` の `MEMSIZE`）です。
 
+**確認**: リンクした実行ファイルのセクションの配置と、スクリプトが定義したシンボルの値を見ます。`.text` が 0 番地から始まり、`.rodata`、`.data`、`.bss` が順に続いていること、`_start` が 0 番地、`__stack_top` が 16MB（`0x01000000`）、`__bss_start`／`__bss_end` が `.bss` の両端になっていることを確かめます。
+
+```console
+$ scripts/cpu0-cc -o build/hello.elf examples/c/hello.c
+$ build/llvm/bin/llvm-readelf -S build/hello.elf | grep -E 'Name|\.text|\.rodata|\.data|\.bss'
+  [Nr] Name              Type            Address  Off    Size   ES Flg Lk Inf Al
+  [ 1] .text             PROGBITS        00000000 001000 002d04 00  AX  0   0  4
+  [ 2] .rodata           PROGBITS        00002d04 003d04 000094 00 AMS  0   0  4
+  [ 3] .data             PROGBITS        00002d98 003d98 000008 00  WA  0   0  4
+  [ 4] .bss              NOBITS          00002da0 003da0 000008 00  WA  0   0  4
+$ build/llvm/bin/llvm-nm -n build/hello.elf | grep -E ' _start| __bss| __heap| __stack_[st]'
+00000000 T _start
+00002da0 B __bss_start
+00002da8 B __bss_end
+00002da8 B __heap_start
+00100000 A __stack_size
+00f00000 A __heap_end
+01000000 A __stack_top
+```
+
+`_start` が 0 番地にあることは、必ずこの方法で確かめてください。cpu0sim は ELF のエントリポイント（`ENTRY(_start)`）から実行を始めるので、`_start` が 0 番地に無くても動いてしまいます。試しに `KEEP(*(.text.start))` の行を消したスクリプトでリンクすると、0 番地には `__cpu0_halt` が、`_start` は `0x10` に置かれ、cpu0sim では `Hello, Cpu0!` と表示されるのに、0 番地から実行を始める Verilog 実装では何も表示せずに終了しました。
+
 ## C ライブラリ: `runtime/libc.c`
 
 必要最小限の関数だけを実装しています。
@@ -160,6 +228,50 @@ putchar:
 
 ヒープは、K&R の `malloc` と同じ「アドレス順のフリーリスト + first fit」方式です。Swift はオブジェクトの確保と解放を頻繁に行うので、解放した領域を再利用できる実装にしています。
 
+**確認**: 関数がどういう命令になったかは、ライブラリを直接逆アセンブルして確かめられます（出力は関数の部分だけを抜粋しています）。
+
+```console
+$ scripts/build-runtime.sh
+$ build/llvm/bin/llvm-objdump -d --disassemble-symbols=putchar build/runtime/libc.a
+00000000 <putchar>:
+       0: 00 ff 20 0f  	lui	$v0, 65280
+       4: 00 00 42 05  	sb	$a0, 0($v0)
+       8: 00 00 24 11  	addu	$v0, $a0, $zero
+       c: 00 00 e0 3c  	ret	$lr
+      10: 00 00 00 00  	nop
+```
+
+動作は、足した関数を呼ぶ小さなプログラムを実行して確かめます。
+
+```console
+$ cat t.c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+  char *p = malloc(16);
+  memcpy(p, "malloc ok", 10);
+  printf("%s %d %x\n", p, -42, 255);
+  free(p);
+  return 0;
+}
+$ scripts/cpu0-cc -o build/t.elf t.c
+$ sim/.build/release/cpu0sim build/t.elf
+malloc ok -42 ff
+```
+
+必要な関数が足りないときは、リンクが `ld.lld: error: undefined symbol: puts` のようなエラーになるので、そのたびに足していけます。コンパイラが生成する呼び出しは、オブジェクトファイルの未定義シンボルを見ると分かります。次の例では、ソースに書いていない `memcpy` が必要になっています。
+
+```console
+$ cat t.c
+struct S { int a[16]; };
+void copy(struct S *d, const struct S *s) { *d = *s; }
+$ build/llvm/bin/clang --target=cpu0el-none-none-elf -ffreestanding -O2 -c t.c -o t.o
+$ build/llvm/bin/llvm-nm -u t.o
+         U memcpy
+```
+
 ## compiler-rt builtins
 
 LLVM は、ターゲットが直接実行できない演算を**ライブラリ関数の呼び出し**に変換します。Cpu0 では次のようなものがあります。
@@ -177,6 +289,30 @@ LLVM は、ターゲットが直接実行できない演算を**ライブラリ�
 これらの実体は、LLVM プロジェクトの compiler-rt（`compiler-rt/lib/builtins/`）にあります。C で書かれているので、**自分のバックエンドでコンパイルすれば Cpu0 用のライブラリになります**。`runtime/Makefile` は、必要なファイルを選んでコンパイルし、`libbuiltins.a` にまとめます。
 
 compiler-rt の約 80 個のファイルは、バックエンドの良いテストにもなります。64 ビット演算やビット操作を多用する、ある程度複雑な C のコードだからです。
+
+**確認**: コンパイラがどの関数を呼ぶかは、オブジェクトファイルの未定義シンボルで分かります。それが `libbuiltins.a` に入っていれば、リンクできます（入っていなければ、リンクが `undefined symbol: __divdi3` のようなエラーになります）。
+
+```console
+$ scripts/build-runtime.sh
+$ cat t.c
+long long quot(long long a, long long b) { return a / b; }
+double add(double a, double b) { return a + b; }
+$ build/llvm/bin/clang --target=cpu0el-none-none-elf -ffreestanding -O2 -c t.c -o t.o
+$ build/llvm/bin/llvm-nm -u t.o
+         U __adddf3
+         U __divdi3
+$ build/llvm/bin/llvm-nm -A build/runtime/libbuiltins.a | grep -E ' T __(divdi3|adddf3)$'
+build/runtime/libbuiltins.a:divdi3.o: 00000000 T __divdi3
+build/runtime/libbuiltins.a:adddf3.o: 00000000 T __adddf3
+```
+
+計算結果が正しいかは、`examples/c/test.c` を実行して確かめます。64 ビット演算や浮動小数点演算の結果を期待値と比べるテストで、全て成功すると最後に次の行を表示し、終了コード 0 で終わります。
+
+```console
+$ scripts/cpu0-cc -o build/test.elf examples/c/test.c
+$ sim/.build/release/cpu0sim build/test.elf | tail -1
+ALL PASSED (0 failures)
+```
 
 ## ビルドと実行
 
@@ -251,6 +387,21 @@ $ vvp -n build/verilog/cpu0IIs
 ```
 
 リンカスクリプトでプログラムを 0 番地から配置しているので、`llvm-objcopy -O binary` の出力がそのまま「0 番地からのメモリの中身」になります。
+
+**確認**: `cpu0.hex` の先頭が、リセットベクタの `jmp`（`0c 00 00 36`）から始まっていることを見ます。
+
+```console
+$ head -1 cpu0.hex
+           0c  00  00  36  50  00  00  36  4c  00  00  36  48  00  00  36
+```
+
+スクリプト全体は、cpu0sim と出力を比べて確かめます。`diff` が何も表示しなければ一致しています。
+
+```console
+$ sim/.build/release/cpu0sim build/hello.elf > sim.txt
+$ scripts/cpu0-verilog -q build/hello.elf > verilog.txt
+$ diff sim.txt verilog.txt
+```
 
 ### cpu0sim との違い
 
@@ -339,6 +490,48 @@ public func step() throws {
 遅延スロットは「分岐先を覚えておき、次の 1 命令を実行した後で `pc` に入れる」という形で実装しています（`delayedTarget`）。
 
 命令の意味を確認したいときは、このファイルを見るのが最も読みやすいはずです。正式な定義は `cpu0.v` ですが、同じ内容を Swift で書き直したものになっています。
+
+**確認**: 命令の実装を書き換えたら、まず単体テストを通します。
+
+```console
+$ scripts/build-sim.sh
+$ swift test --package-path sim
+```
+
+個々の命令の動きは、手書きの短いアセンブリをトレース付きで実行すると確かめられます。ランタイムは要りません。次の例は遅延スロットの確認で、`jsub` の次の `addiu` が実行されてから分岐していること（`a0` が 11 になる）、`lr` に `jsub` のアドレス + 8 が入ることが分かります。
+
+```console
+$ cat t.s
+        .globl  _start
+_start: addiu   $a0, $zero, 1
+        jsub    f
+        addiu   $a0, $a0, 10    # 遅延スロット: 分岐の前に実行される
+        ret     $lr             # 到達しない
+        nop
+f:      addu    $v0, $a0, $zero
+        addiu   $lr, $zero, -1
+        ret     $lr             # -1 番地へ ret → 終了 (終了コードは v0)
+        nop
+$ build/llvm/bin/llvm-mc -triple=cpu0el -filetype=obj t.s -o t.o
+$ build/llvm/bin/ld.lld --image-base=0 -Ttext=0 t.o -o build/t.elf
+$ sim/.build/release/cpu0sim -t -s build/t.elf; echo $?
+00000000:  09400001  addiu  $a0, $zero, 1            # a0=00000001
+00000004:  3b00000c  jsub   0x00000014               # lr=0000000c
+00000008:  0944000a  addiu  $a0, $a0, 10             # a0=0000000b
+00000014:  11240000  addu   $v0, $a0, $zero          # v0=0000000b
+00000018:  09e0ffff  addiu  $lr, $zero, -1           # lr=ffffffff
+0000001c:  3ce00000  ret    $lr
+00000020:  00000000  nop
+cpu0sim: 7 命令を実行しました
+11
+```
+
+同じファイルを Verilog 実装で動かすと、実行した命令数を突き合わせられます（35 クロック ÷ 5 = 7 命令）。
+
+```console
+$ scripts/cpu0-verilog build/t.elf 2>&1 | grep 'total cpu cycles'
+total cpu cycles = 35
+```
 
 ### 使い方
 
