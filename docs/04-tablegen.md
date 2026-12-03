@@ -172,6 +172,13 @@ class Cpu0Inst<dag outs, dag ins, string asmstr, list<dag> pattern>
   let Pattern = pattern;        // 命令選択パターン
 }
 
+// エンコーディングを持たない擬似命令 (後述)
+class Cpu0Pseudo<dag outs, dag ins, list<dag> pattern>
+    : Cpu0Inst<outs, ins, "", pattern> {
+  let isCodeGenOnly = 1;        // アセンブラ／逆アセンブラの対象にしない
+  let isPseudo = 1;             // エンコーダを生成しない
+}
+
 // A 型: レジスタ 3 つ + 12 ビット即値
 class FA<bits<8> op, dag outs, dag ins, string asmstr, list<dag> pattern>
     : Cpu0Inst<outs, ins, asmstr, pattern> {
@@ -307,7 +314,7 @@ def : Pat<(brcond (i32 (setlt CPURegs:$lhs, CPURegs:$rhs)), bb:$dst),
 
 ### 擬似命令
 
-エンコーディングを持たず、コード生成の途中だけ存在する命令です。
+エンコーディングを持たず、コード生成の途中だけ存在する命令です。[命令形式](#命令形式)で定義した `Cpu0Pseudo` を継承して作ります。アセンブリの書式は空文字列で、`isPseudo` と `isCodeGenOnly` が立っているので、エンコーダ・デコーダ・アセンブラのどれにも現れません。
 
 ```tablegen
 class HiLoPseudo<SDPatternOperator OpNode>
