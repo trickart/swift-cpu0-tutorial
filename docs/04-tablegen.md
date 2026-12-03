@@ -25,6 +25,32 @@ LLVM のバックエンドは、CPU の「データ」にあたる部分（レ�
 
 生成されたファイルは `build/llvm/lib/Target/Cpu0/` にあります。中身を見ると理解が進みます。
 
+## 書き換えたら確かめる
+
+`.td` を書き換えたときは、LLVM 全体をビルドし直す前に `llvm-tblgen` を直接実行すると、1 秒とかからずに結果が分かります。以降の各節の「確認」では、次のシェル関数を使います（リポジトリのルートで定義してください）。
+
+```console
+$ L=swift-project/llvm-project/llvm
+$ tblgen() { build/llvm/bin/llvm-tblgen -I $L/include -I $L/lib/Target/Cpu0 \
+               $L/lib/Target/Cpu0/Cpu0.td "$@"; }
+```
+
+確認には 3 つの段階があります。
+
+| 段階 | コマンド | 分かること |
+|---|---|---|
+| 1. 構文 | `tblgen -o /dev/null` | 構文エラー、未定義の名前、`let` の対象の間違い |
+| 2. 生成 | `tblgen -gen-dag-isel -o /dev/null` など | そのバックエンド（生成器）が検出する意味的な誤り |
+| 3. 動作 | `scripts/build-llvm.sh llc llvm-mc` の後に `llc`／`llvm-mc` | 生成されたコードが C++ と噛み合い、意図どおり動くか |
+
+段階 1 はオプションなし（`-print-records` と同じ）で、**クラスを展開できるかどうかしか見ません**。たとえば「オペランドの数が合わないパターン」は段階 1 を通ってしまい、`-gen-dag-isel` で初めてエラーになります。`-gen-...` のオプションは、冒頭の表の生成物と 1 対 1 に対応しています（`CMakeLists.txt` の `tablegen(...)` の行と同じものです）。
+
+全ての生成器をまとめて通すには、`.inc` だけをビルドします。
+
+```console
+$ scripts/build-llvm.sh Cpu0CommonTableGen
+```
+
 ## ルート: `Cpu0.td`
 
 ```tablegen
@@ -47,6 +73,13 @@ def Cpu0 : Target {
 ```
 
 TableGen の基本は「クラス（`class`）を定義し、そのインスタンス（`def`）を作る」ことです。`llvm/Target/Target.td` が `Register`、`Instruction`、`Target` などの基底クラスを定義しており、ターゲットはそれを継承した `def` を並べます。
+
+**確認**: まず全体が構文として通ることを確かめます。何も表示されなければ成功です。`ProcessorModel` を足したときは、CPU 名の表に入ったことも見ておきます。
+
+```console
+$ tblgen -o /dev/null
+$ tblgen -gen-subtarget | grep -n '"generic"\|"cpu032II"'
+```
 
 ## レジスタ: `Cpu0RegisterInfo.td`
 
@@ -74,6 +107,15 @@ def LO   : Cpu0Reg<0, "lo">, DwarfRegNum<[19]>;
 - 文字列（`"sp"`）がアセンブリでの名前です。
 - `DwarfRegNum` はデバッグ情報でのレジスタ番号です。
 
+**確認**: 定義したレジスタの一覧（C++ の列挙値になる名前）を表示します。
+
+```console
+$ tblgen -print-enums -class=Cpu0Reg
+A0, A1, AT, EPC, FP, GP, HI, LO, LR, PC, S0, S1, SP, SW, T0, T1, T9, V0, V1, ZERO,
+```
+
+アセンブリでの名前は、ビルドした後に `llvm-mc` でその名前を使った命令をアセンブルしてみるのが確実です（[命令形式](#命令形式)の確認を参照）。
+
 ### レジスタクラス
 
 ```tablegen
@@ -94,6 +136,15 @@ def HILO : RegisterClass<"Cpu0", [i32], 32, (add HI, LO)> {
 ```
 
 `HI`／`LO` は `mult` や `div` が暗黙に書き込むだけなので、割り付け対象外にします。
+
+**確認**: 生成された配列の並びが、割り付けの優先順として意図したとおりかを見ます。
+
+```console
+$ tblgen -gen-register-info | grep -A2 'MCPhysReg CPURegs\[\]'
+  const MCPhysReg CPURegs[] = {
+    Cpu0::V0, Cpu0::V1, Cpu0::A0, Cpu0::A1, Cpu0::T9, Cpu0::T0, Cpu0::T1, Cpu0::S0, Cpu0::S1, Cpu0::FP, Cpu0::ZERO, Cpu0::AT, Cpu0::GP, Cpu0::SP, Cpu0::LR, Cpu0::SW,
+  };
+```
 
 ## 呼出規約: `Cpu0CallingConv.td`
 
@@ -150,6 +201,34 @@ def CSR : CalleeSavedRegs<(add LR, FP, S1, S0)>;
 
 callee-saved レジスタの一覧です。ここから `CSR_SaveList`（配列）と `CSR_RegMask`（ビットマスク）が生成され、`Cpu0RegisterInfo.cpp` が使います。
 
+**確認**: 生成された関数を読んで、規則の順番が意図どおりかを確かめます。`CSR` は `-gen-register-info` の側に出力されます。
+
+```console
+$ tblgen -gen-callingconv | sed -n '/^static bool CC_Cpu0(/,/^}/p'
+$ tblgen -gen-register-info | grep CSR_SaveList
+static const MCPhysReg CSR_SaveList[] = { Cpu0::LR, Cpu0::FP, Cpu0::S1, Cpu0::S0, 0 };
+```
+
+動作は、引数が 3 つの関数をコンパイルすると分かります。3 つ目がスタックから読まれていれば、規則どおりです。
+
+```console
+$ scripts/build-llvm.sh llc
+$ cat t.ll
+define i32 @f(i32 %a, i32 %b, i32 %c) {
+  %t = add i32 %a, %b
+  %r = add i32 %t, %c
+  ret i32 %r
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf t.ll -o -
+	addu	$v0, $a0, $a1
+	ld	$v1, 0($sp)
+	addu	$v0, $v0, $v1
+	ret	$lr
+	nop
+```
+
+（出力は命令の行だけを抜粋しています。以降も同様です。）
+
 ## 命令: `Cpu0InstrFormats.td` と `Cpu0InstrInfo.td`
 
 ### 命令形式
@@ -197,6 +276,29 @@ class FA<bits<8> op, dag outs, dag ins, string asmstr, list<dag> pattern>
 
 `Inst{23-20} = ra` は「ビット 23〜20 に `ra` という名前のオペランドの値を入れる」という意味です。**フィールド名（`ra`）とオペランド名（`$ra`）が一致**することで、エンコーダとデコーダが自動生成されます。
 
+**確認**: この形式を使う命令の `Inst` を表示して、ビット配置を目で確かめます（左端がビット 31）。
+
+```console
+$ tblgen -print-records | sed -n '/^def ADDu /,/^}/p' | grep 'Inst ='
+  field bits<32> Inst = { 0, 0, 0, 1, 0, 0, 0, 1, ra{3}, ra{2}, ra{1}, ra{0}, rb{3}, rb{2}, rb{1}, rb{0}, rc{3}, rc{2}, rc{1}, rc{0}, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+```
+
+フィールド名とオペランド名の食い違いは、この表示では分かりません（オペランドを `$rx` と書いても `Inst` は `ra{3}, ...` のままです）。検出するのは `-gen-emitter` で、`No operand named ra in record ...` というエラーになります。`-gen-disassembler` は検出しないので、必ずエンコーダの側を通します。
+
+```console
+$ tblgen -gen-emitter -o /dev/null
+```
+
+最後は実際にアセンブルして、機械語が [01 章](01-cpu0-isa.md)の表どおりかを確かめます（リトルエンディアンなので、バイトは下位から並びます）。
+
+```console
+$ scripts/build-llvm.sh llvm-mc
+$ echo 'addu $v0, $a0, $a1' | build/llvm/bin/llvm-mc -triple=cpu0el -show-encoding
+	addu	$v0, $a0, $a1                   # encoding: [0x00,0x50,0x24,0x11]
+$ echo '0x00 0x50 0x24 0x11' | build/llvm/bin/llvm-mc -triple=cpu0el -disassemble
+	addu	$v0, $a0, $a1
+```
+
 ### 1 つの命令を読む
 
 `addu` を例に、命令定義を分解してみます。
@@ -241,6 +343,33 @@ def AND  : ArithLogicR<0x18, "and", and, 1>;
 def ADD  : ArithLogicR<0x13, "add", null_frag, 1>;
 ```
 
+**確認**: 命令を足したり書き換えたりしたら、展開後のレコードで主要なフィールドを見ます。
+
+```console
+$ tblgen -print-records | sed -n '/^def ADDu /,/^}/p' | grep -E 'AsmString|Pattern|isCommutable'
+  string AsmString = "addu	$ra, $rb, $rc";
+  list<dag> Pattern = [(set CPURegs:$ra, (add CPURegs:$rb, CPURegs:$rc))];
+  bit isCommutable = 1;
+```
+
+パターンが命令選択に使えるかは `-gen-dag-isel` が検査します。そのうえで、その演算を含む IR をコンパイルし、命令選択の直後の状態（`-stop-after=finalize-isel`）で目的の命令になっているかを見ます。
+
+```console
+$ tblgen -gen-dag-isel -o /dev/null
+$ scripts/build-llvm.sh llc
+$ cat t.ll
+define i32 @f(i32 %a, i32 %b) {
+  %r = add i32 %a, %b
+  ret i32 %r
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -stop-after=finalize-isel t.ll -o -
+    %2:cpuregs = ADDu %0, %1
+    $v0 = COPY %2
+    RetLR implicit $v0
+```
+
+パターンを消したり間違えたりすると、ここで `Cannot select` というエラーになります。
+
 ### オペランドの種類
 
 レジスタ以外のオペランドは `Operand` として定義します。
@@ -279,6 +408,17 @@ def mem : Operand<iPTR> {
 
 `mem` の `MIOperandInfo = (ops CPURegs, simm16)` は「アセンブリ上は 1 つのオペランドだが、内部ではベースレジスタとオフセットの 2 つ」という意味です。
 
+**確認**: `llvm-tblgen` は関数名を文字列として出力するだけなので、**名前の綴り間違いや関数の書き忘れは、ビルドして初めてコンパイルエラーとして分かります**。ビルドが通ったら、そのオペランドを使う命令をアセンブルし、逆アセンブルして元に戻ることを確かめます。エンコード・デコード・出力・解析の 4 つの関数を一度に通せます。
+
+```console
+$ scripts/build-llvm.sh llvm-mc llvm-objdump
+$ printf 'ld $v0, 4($sp)\nbeq $a0, $a1, 8\n' \
+    | build/llvm/bin/llvm-mc -triple=cpu0el -filetype=obj \
+    | build/llvm/bin/llvm-objdump -d -
+       0: 04 00 2d 01  	ld	$v0, 4($sp)
+       4: 08 00 45 37  	beq	$a0, $a1, 8 <.text+0x10>
+```
+
 ### 即値の条件: `PatLeaf`
 
 `addiu` は即値が 16 ビットに収まるときしか使えません。この条件は `PatLeaf` で書きます。
@@ -290,6 +430,33 @@ def ADDiu : ArithLogicI<0x09, "addiu", add, simm16, immSExt16>;
 ```
 
 `[{ ... }]` の中は C++ のコード片で、生成される命令選択コードにそのまま埋め込まれます。`N` はマッチ対象の定数ノードです。
+
+**確認**: コード片は `Cpu0GenDAGISel.inc` にそのまま写されるので、C++ としての誤りはビルドするまで分かりません。写された結果は次のように見られます。
+
+```console
+$ tblgen -gen-dag-isel | grep -n 'isInt<16>'
+$ scripts/build-llvm.sh llc
+```
+
+条件が効いているかは、境界の両側の定数で試します。`32767` は `addiu` 1 命令になり、`32768` は定数を別の命令で作ってから `addu` する形になります。
+
+```console
+$ cat t.ll
+define i32 @f(i32 %a) {
+  %r = add i32 %a, 32767
+  ret i32 %r
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf t.ll -o -
+	addiu	$v0, $a0, 32767
+	ret	$lr
+	nop
+$ sed -i '' 's/32767/32768/' t.ll      # GNU sed では -i のみ
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf t.ll -o -
+	ori	$v0, $zero, 32768
+	addu	$v0, $a0, $v0
+	ret	$lr
+	nop
+```
 
 ### 命令に書き切れないパターン: `Pat<>`
 
@@ -311,6 +478,33 @@ def : Pat<(brcond (i32 (setlt CPURegs:$lhs, CPURegs:$rhs)), bb:$dst),
 左が入力（ターゲット非依存の DAG）、右が出力（Cpu0 の命令）です。`HI16`／`LO16` は `SDNodeXForm` で、定数を変換する C++ コード片です。
 
 複数のパターンにマッチする場合は、より「複雑な」（多くのノードを一度に覆う）パターンが優先されます。たとえば `x == 0` は、汎用の `seteq` パターンよりも `(seteq CPURegs:$lhs, 0)` という専用パターンが先に選ばれます。
+
+**確認**: `Pat<>` の誤り（型が推論できない、出力側の命令のオペランド数が合わない、など）は `-gen-dag-isel` が検出します。**構文チェックだけでは見つからない**ので、パターンを書いたら必ずこれを通します。
+
+```console
+$ tblgen -gen-dag-isel -o /dev/null
+```
+
+通ったら、そのパターンが実際に選ばれるかを確かめます。次の例では、定数のパターンと `seteq` のパターンの両方が使われています。
+
+```console
+$ scripts/build-llvm.sh llc
+$ cat t.ll
+define i32 @f(i32 %a, i32 %b) {
+  %s = add i32 %a, 100000
+  %e = icmp eq i32 %s, %b
+  %r = zext i1 %e to i32
+  ret i32 %r
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -stop-after=finalize-isel t.ll -o -
+    %2:cpuregs = LUi 1
+    %3:cpuregs = ORi killed %2, 34464
+    %4:cpuregs = ADDu %0, killed %3
+    %5:cpuregs = XOR killed %4, %1
+    %6:cpuregs = SLTiu killed %5, 1
+```
+
+どのパターンが選ばれたかを 1 ノードずつ追いたいときは、`llc -debug-only=isel` を使います（[06 章](06-codegen.md)）。
 
 ### 擬似命令
 
@@ -345,6 +539,35 @@ let isReturn = 1, isTerminator = 1, isBarrier = 1, hasCtrlDep = 1 in
 
 `RetLR` が無いと `RET_GLUE` にマッチするパターンが 1 つも無くなり、`ret void` だけの関数でも命令選択が `Cannot select` で失敗します。最小構成のバックエンドでも必要な定義です。
 
+**確認**: 擬似命令の一覧は、基底クラスを指定して表示できます。
+
+```console
+$ tblgen -print-enums -class=Cpu0Pseudo
+ADJCALLSTACKDOWN, ADJCALLSTACKUP, PseudoMULHS, PseudoMULHU, PseudoSDIV, PseudoSREM, PseudoUDIV, PseudoUREM, RetLR,
+```
+
+擬似命令は td と C++（展開する側）の両方が揃って初めて動くので、「命令選択の直後には擬似命令がある」ことと「最終的なアセンブリでは実命令になっている」ことの 2 点を見ます。
+
+```console
+$ scripts/build-llvm.sh llc
+$ cat t.ll
+define i32 @f(i32 %a, i32 %b) {
+  %r = sdiv i32 %a, %b
+  ret i32 %r
+}
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -stop-after=finalize-isel t.ll -o -
+    %2:cpuregs = PseudoSDIV %0, %1, implicit-def dead $hi, implicit-def dead $lo
+    $v0 = COPY %2
+    RetLR implicit $v0
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf t.ll -o -
+	div	$a0, $a1
+	mflo	$v0
+	ret	$lr
+	nop
+```
+
+展開を書き忘れた擬似命令は、アセンブリの出力時に `Cpu0AsmPrinter` の `assert`（`pseudo instruction reached the AsmPrinter`）で止まります。
+
 ### 命令の属性
 
 ```tablegen
@@ -366,7 +589,25 @@ let isCall = 1, hasDelaySlot = 1, Defs = [LR] in
 | `hasDelaySlot` | 遅延スロットを持つ。`Cpu0DelaySlotFiller` がこれを見て `nop` を挿入する（[08 章](08-instrinfo-branches.md)） |
 | `Defs` / `Uses` | 暗黙に書く／読むレジスタ |
 
-これらを間違えると、最適化パスが誤った変形をします。`llc -verify-machineinstrs` を付けると、多くの間違いを検出できます。
+これらを間違えると、最適化パスが誤った変形をします。
+
+**確認**: `let ... in` がどの命令に効いているかは、展開後のレコードで確かめられます。
+
+```console
+$ tblgen -print-records | sed -n '/^def JSUB /,/^}/p' | grep -E 'isCall|hasDelaySlot|isBarrier|Defs'
+  list<Register> Defs = [LR];
+  bit isBarrier = 0;
+  bit isCall = 1;
+  bit hasDelaySlot = 1;
+```
+
+属性の間違いは `llvm-tblgen` では検出できません。ビルドした後、`llc -verify-machineinstrs` を付けてコンパイルすると、多くの間違い（末尾以外に置かれた terminator、定義されていないレジスタの使用など）を検出できます。バックエンドの回帰テストもこのオプション付きで実行されるので、まとめて流すのが手軽です。
+
+```console
+$ scripts/build-llvm.sh llc
+$ build/llvm/bin/llc -mtriple=cpu0el-none-none-elf -verify-machineinstrs t.ll -o /dev/null
+$ build/llvm/bin/llvm-lit -v $L/test/CodeGen/Cpu0
+```
 
 ### Cpu0 固有の DAG ノード
 
@@ -382,23 +623,40 @@ def Cpu0Lo : SDNode<"Cpu0ISD::LO", SDTIntUnaryOp>;
 
 `"Cpu0ISD::CALL"` という文字列から、C++ の列挙値 `Cpu0ISD::CALL` が生成されます（`-gen-sd-node-info`。以前の LLVM では C++ のヘッダに手で `enum` を書いていました）。これらのノードは `Cpu0ISelLowering.cpp` が作り、td のパターンが命令に変換します。
 
-## 確認
-
-TableGen の出力を直接見ることができます。
+**確認**: 生成される列挙値を表示します。C++ 側で使う名前（`Cpu0ISD::RET_GLUE` など）と一致していなければ、ビルドでコンパイルエラーになります。
 
 ```console
-$ cd swift-project/llvm-project/llvm
-$ ../../../build/llvm/bin/llvm-tblgen -I include -I lib/Target/Cpu0 \
-    lib/Target/Cpu0/Cpu0.td -print-records | grep -A40 '^def ADDu '
+$ tblgen -gen-sd-node-info | grep -A5 'enum GenNodeType'
+enum GenNodeType : unsigned {
+  CALL = ISD::BUILTIN_OP_END,
+  HI,
+  LO,
+  RET_GLUE,
+};
 ```
 
-`-print-records` は、クラスの継承を全て展開した結果を表示します。`let` がどう効いているか分からなくなったときに便利です。
+## まとめて確認する
 
-生成された命令選択の表を覗くこともできます。
+個々の節の確認が済んだら、最後に全体を通します。
 
 ```console
+$ scripts/build-llvm.sh Cpu0CommonTableGen       # 全ての .inc を生成 (全生成器のエラー検査)
+$ scripts/build-llvm.sh llc llvm-mc llvm-objdump # C++ と合わせてビルド
+$ build/llvm/bin/llvm-lit -v $L/test/CodeGen/Cpu0 $L/test/MC/Cpu0
+```
+
+`test/MC/Cpu0` は命令のエンコーディングを、`test/CodeGen/Cpu0` は命令選択の結果を検査するテストです。命令やパターンを足したら、ここにテストも足しておくと、後の変更で壊したときにすぐ分かります。
+
+`.td` の変更が Swift まで含めて正しく動くかは、`scripts/run-tests.sh` で確かめます（[02 章](02-build.md)）。
+
+調べものには次の 2 つが便利です。
+
+```console
+$ tblgen -print-records | sed -n '/^def ADDu /,/^}/p'
 $ grep -n 'ADDiu' build/llvm/lib/Target/Cpu0/Cpu0GenDAGISel.inc | head
 ```
+
+`-print-records` は、クラスの継承を全て展開した結果を表示します。`let` がどう効いているか分からなくなったときに使います。2 つ目は、生成された命令選択の表から、ある命令を出力するパターンを探しています。
 
 ## 手で書くときのヒント
 
